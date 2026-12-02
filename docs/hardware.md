@@ -1,5 +1,22 @@
 # Hardware and model support
 
+An experimental BF16/FP8 Ascend backend is also available, targeting
+Ascend950DT with Triton Ascend. Its 16/24-column score-bound paths skip rejected
+32-key tiles using a fixed-head conservative planner and a device-side adaptive
+tile-survival policy. `FLASHTOPK_ASCEND_PRUNE_COLS=16|24` selects the width for
+`pruning="always"`; adaptive evaluates full scan/16/24 using separate Ascend
+costs, both defaulting to `2,3,1`. It does not use the NVIDIA pruning cost model;
+other Ascend devices are not validated. See [Ascend setup and limitations](ascend.md).
+FP8 E4M3FN defaults to `FLASHTOPK_ASCEND_FP8_MODE=native` on the targeted stack;
+machine-code inspection confirms `MMAD.e4m3e4m3`. `decode` retains compatibility
+arithmetic with persistent full-KV and chunk-query BF16 buffers. Default `auto` selection uses
+short dense or candidate execution; integer pair selection supports key lengths
+up to `2**31 - 1`. Window checks, adaptive dispatch and recovery stay on device.
+On 950DT, SIMT window/statistics atomics enable `GLOBAL` and `RELAXED` NPUGraph
+replay. Fullgraph `npugraph_ex` compilation passes `GLOBAL` capture; other
+compiler backend results are recorded in the Ascend guide.
+The GPU tuning information below is unchanged.
+
 FlashTopK runs on NVIDIA Hopper (SM90) and Blackwell (SM100) GPUs, with FP8 or BF16 operands. The kernels follow the GPU's architecture; adaptive pruning's cost model (`PRUNE_COSTS` in [`flashtopk/plan.py`](../flashtopk/plan.py)) follows the GPU itself.
 
 | GPU | architecture | FP8 | BF16 | adaptive pruning |
