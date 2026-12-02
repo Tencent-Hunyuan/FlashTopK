@@ -4,8 +4,6 @@
 import pytest
 import torch
 
-from flashtopk.kernels import launch
-
 TOPK = 2048
 
 
@@ -45,6 +43,8 @@ def make_call(rows, seq_len_kv, dtype, seed=0, windows="causal", spread=1.0):
 
 def dense_scores(q, kv, scales, weights, ks, ke, rows_at_once=512):
     """Every in-window score by the dense scan (the selection's own bits), -inf elsewhere: [rows, seq_len_kv]."""
+    from flashtopk.kernels import launch
+
     n, L = q.shape[0], kv.shape[0]
     out = torch.full((n, L), float("-inf"), device=q.device)
     scratch = torch.empty(n, dtype=torch.int32, device=q.device)
