@@ -82,7 +82,7 @@ TIE_CAP = 256  # max pivot-bin elements ranked in registers/SMEM before falling 
 # A row whose fullest bucket holds more keys falls back to the sample sort (each key's place costs a pass over
 # its bucket).
 BUCKET_LIMIT = 48
-RECOVERY_ROWS = 64
+RECOVERY_ROWS = 128
 HEALTH_WORDS = 8
 H_OVERFLOW, H_UNDERFILL, H_CAND_MAX, H_CAND_SUM, H_BAD = 0, 1, 3, 4, 7
 _NEG_INF_BITS = 0xFF800000
@@ -223,11 +223,13 @@ class Select:
     own row of the stage buffers otherwise. STAGED: one CTA per slot, over the slot's stage rows. A slot whose map
     entry is negative is skipped."""
 
-    def __init__(self, topk: int, source: int = CANDIDATES, write_scores: bool = True, has_gate: bool = False):
+    def __init__(self, topk: int, source: int = CANDIDATES, write_scores: bool = True, has_gate: bool = False,
+                 record_failed_rows: bool = False):
         self.topk = topk
         self.source = source
         self.write_scores = write_scores
         self.has_gate = has_gate and (source == CANDIDATES)
+        self.record_failed_rows = record_failed_rows
 
     @cute.jit
     def __call__(
@@ -237,7 +239,7 @@ class Select:
         cand_cnt: cute.Tensor,  # [rows] i32: candidates appended, may exceed cap (CANDIDATES)
         ks: cute.Tensor,  # [rows] window starts
         ke: cute.Tensor,
-        row_map: cute.Tensor,  # [slots] i32: output row, or -1 (DENSE, STAGED)
+        row_map: cute.Tensor,  # [slots] i32: output row or -1 (DENSE, STAGED), failed rows out (CANDIDATES)
         origin: cute.Tensor,  # [rows] f32: seed_prep origin (used when has_gate=True)
         inv_delta: cute.Tensor,  # [rows] f32: seed_prep inv_delta (used when has_gate=True)
         th_bucket: cute.Tensor,  # [rows] i32: seed_prep th_bucket (used when has_gate=True)
@@ -1217,13 +1219,15 @@ class Select:
                     health = mHealth.iterator.toint()
                     overflow = raw_n > cap
                     underfill = valid < expected
+                    if cutlass.const_expr(self.record_failed_rows):
+                        mMap[row] = select_i32(overflow | underfill, row, Int32(-1))
                     if overflow:
                         atomic_add_global_u64(health + H_OVERFLOW * 8, cutlass.Int64(1))
                     if underfill:
                         atomic_add_global_u64(health + H_UNDERFILL * 8, cutlass.Int64(1))
                     if overflow | underfill:
                         bad_slot = atomic_add_global_u64(health + H_BAD * 8, cutlass.Int64(1))
-                        if bad_slot < RECOVERY_ROWS:
+                        if bad_slot < cutlass.Int64(mBad.layout.shape[0]):
                             mBad[Int32(bad_slot)] = row
                     candidates = cutlass.Int64(max(raw_n, Int32(0)))
                     if (stats != 0) | overflow:

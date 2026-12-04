@@ -7,8 +7,8 @@ A call is healthy, or it has a few bad rows (at most RECOVERY_ROWS, recorded by 
     (sorted, so the recovery's work does not depend on the order the rows went bad): its output row in row_map, its
     window, its q rows and weights gathered (q in the SM90 kernels' operand layout on SM90). Otherwise its map entry
     is -1 and its window empty.
-  * The other CTAs cover the call's rows for whole-call recovery: with many bad rows every row maps to itself and
-    keeps its window; otherwise the map is -1 and the windows are empty.
+  * The other CTAs cover the call's rows for recovery using the original query layout. With many bad rows, the
+    selector's failed rows keep their windows and map entries. Other entries are cleared.
 
 Empty windows make the dense scans that follow nearly free, and a -1 map entry makes the selection skip the slot, so
 a healthy call pays a few short launches and no host read.
@@ -46,7 +46,7 @@ class Triage:
         slot_ke: cute.Tensor,
         q_gather: cute.Tensor,  # [RECOVERY_ROWS * NUM_HEADS * words_per_head] i32 out
         w_gather: cute.Tensor,  # [RECOVERY_ROWS, NUM_HEADS] f32 out
-        whole_map: cute.Tensor,  # [num_q] i32 out
+        whole_map: cute.Tensor,  # [num_q] i32 inout: failed row or -1
         whole_ks: cute.Tensor,  # [num_q] i32 out
         whole_ke: cute.Tensor,
         num_q: Int32,
@@ -111,6 +111,9 @@ class Triage:
             r = (bid - RECOVERY_ROWS) * THREADS + tid
             if r < num_q:
                 whole = failed & ((bad <= cutlass.Int64(0)) | (bad > cutlass.Int64(RECOVERY_ROWS)))
-                mWhole[r] = select_i32(whole, r, Int32(-1))
-                mWks[r] = select_i32(whole, mKs[r], Int32(0))
-                mWke[r] = select_i32(whole, mKe[r], Int32(0))
+                rescore = cutlass.Boolean(False)
+                if whole:
+                    rescore = (bad <= cutlass.Int64(0)) | (mWhole[r] == r)
+                mWhole[r] = select_i32(rescore, r, Int32(-1))
+                mWks[r] = select_i32(rescore, mKs[r], Int32(0))
+                mWke[r] = select_i32(rescore, mKe[r], Int32(0))

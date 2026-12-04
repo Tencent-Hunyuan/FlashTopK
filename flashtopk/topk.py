@@ -36,13 +36,13 @@ from .recovery import Recovery
 
 NUM_BUCKETS = 256
 SAMPLE_LEN = 8192
-SHARED_MIN_SAMPLES = 2048
+SHARED_MIN_SAMPLES = 4096
 KEYS_PER_SAMPLE = 128
 # Below this key count, scoring densely into the existing arena avoids running the scan twice (sample + full window).
 DENSE_DIRECT_MAX_KEYS = 8192
 # A sampled row's gate starts at about GATE_SLACK * topk candidates (recovery covers a miss), and no tighter than
 # the K_MIN-th best sample.
-GATE_SLACK = 2.0
+GATE_SLACK = 1.45
 K_MIN = 32
 # A row read whole aims its gate at its (topk + SEED_MARGIN)-th best key, so a gate bucket of exactly topk keys
 # cannot drop the topk-th.
@@ -378,7 +378,8 @@ class Selector:
                                       flag=self._flag, expected_flag=1)
                 pruned = self._flag
             launch.select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_rows,
-                          write_scores=self.return_scores, gate=(origin, inv_delta, th_bucket))
+                          write_scores=self.return_scores, gate=(origin, inv_delta, th_bucket),
+                          failed_rows=self._recovery.whole_map[:num_q])
             self._recovery.run(q, kv, kv_scales, weights, ks, ke, health, bad_rows, scores, indices)
         return health, pruned, estimate
 

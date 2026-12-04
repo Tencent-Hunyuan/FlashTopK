@@ -7,7 +7,7 @@ selection counts bad rows and records the first RECOVERY_ROWS of them; triage (k
   * per-row recovery, at most RECOVERY_ROWS bad rows: their q rows are gathered into slots, scored densely over their
     windows, and each slot's exact top-k replaces its row. Windows of at least SPLIT_MIN_KEYS keys are cut into
     slices whose top-ks are selected first, so a long row keeps the whole GPU busy;
-  * whole-call recovery, more bad rows: every row is rescored densely, `chunk` rows at a time, and reselected;
+  * more bad rows: keep the original query layout and rescore only the failed windows, `chunk` rows at a time;
   * nothing: every stage sees empty windows and unmapped slots, and returns at once.
 
 A recovered row is the exact top-k of the dense scan's scores, which are the scan's own bits, in canonical order:
@@ -20,6 +20,7 @@ import math
 
 import torch
 
+from . import graph_recovery
 from .kernels import launch
 from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS
 from .kernels.selection import RECOVERY_ROWS
@@ -70,10 +71,39 @@ class Recovery:
 
     def run(self, q, kv, kv_scales, weights, ks, ke, health, bad_rows, scores, indices) -> None:
         """Enqueue the recovery of this call's selection (scores / indices, its health and bad-row table)."""
-        num_q, seq_len_kv = q.shape[0], kv.shape[0]
-        sm90 = launch.arch(q) == 9
+        capture_resources = graph_recovery.setup(health)
+        if capture_resources is None:
+            self._triage(q, weights, ks, ke, health, bad_rows)
+            self._per_row(q, kv, kv_scales, scores, indices)
+            self._whole(q, kv, kv_scales, weights, scores, indices)
+            return
+
+        # Child capture uses pre-existing device buffers. In particular, prepare padded scales and the unused
+        # selector health on the parent stream so their storage has the parent capture's lifetime.
+        if kv_scales is None:
+            launch.unit_scales(kv)
+        else:
+            kv_scales = launch.padded_scales(kv_scales)
+        launch._unused_health(kv.device.index)
+
+        def per_row():
+            self._triage(q, weights, ks, ke, health, bad_rows)
+            self._per_row(q, kv, kv_scales, scores, indices)
+
+        def whole():
+            self._triage(q, weights, ks, ke, health, bad_rows)
+            self._whole(q, kv, kv_scales, weights, scores, indices)
+
+        graph_recovery.capture(capture_resources, health, per_row, whole)
+
+    def _triage(self, q, weights, ks, ke, health, bad_rows):
+        num_q = q.shape[0]
         launch.triage(health, bad_rows, ks, ke, q, weights, self.row_map, self.slot_ks, self.slot_ke, self.q_gather,
                       self.w_gather, self.whole_map[:num_q], self.whole_ks[:num_q], self.whole_ke[:num_q])
+
+    def _per_row(self, q, kv, kv_scales, scores, indices):
+        seq_len_kv = kv.shape[0]
+        sm90 = launch.arch(q) == 9
 
         # per-row: the gathered slots
         dense = self.arena[: RECOVERY_ROWS * seq_len_kv].view(RECOVERY_ROWS, seq_len_kv)
@@ -90,7 +120,9 @@ class Recovery:
         else:
             launch.select_dense(dense, self.slot_ks, self.slot_ke, self.row_map, scores, indices)
 
-        # whole call, `chunk` rows at a time
+    def _whole(self, q, kv, kv_scales, weights, scores, indices):
+        num_q, seq_len_kv = q.shape[0], kv.shape[0]
+        sm90 = launch.arch(q) == 9
         chunk = dense_rows(self.arena.numel(), seq_len_kv, num_q)
         full_operand = launch.q_operand_sm90(q) if sm90 else None
         for off in range(0, num_q, chunk):

@@ -27,12 +27,20 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32
 
-from .common import abs_f32, div_rn, fma_rn, fmax, fmin, i32_to_f32_rn, mul_rn, sub_rn
-from .simt import THREADS, WARPS, atomic_min_shared_s32, red_add_shared_u32, block_inclusive_scan_i32, ceil_f32, \
-    f32_to_i32_rz, finite
+from .common import abs_f32, div_rn, fma_rn, fmax, fmin, i32_to_f32_rn, load_global_v4_b32, mul_rn, sub_rn
+from .simt import THREADS, WARPS, ascending_key, atomic_min_shared_s32, bits_f32, red_add_shared_u32, \
+    block_inclusive_scan_i32, ceil_f32, f32_to_i32_rz, finite
 
 NUM_BUCKETS = 256
 NSUB = 4  # sub-histograms, to spread shared-memory atomics
+REGISTER_SAMPLES = 4096
+
+
+@cute.jit
+def score_from_ascending_key(key) -> Float32:
+    sign = cutlass.Uint32(0x80000000)
+    flip = sign if (key & sign) != cutlass.Uint32(0) else cutlass.Uint32(0xFFFFFFFF)
+    return bits_f32(key ^ flip)
 
 
 class SeedPrep:
@@ -80,20 +88,44 @@ class SeedPrep:
         mx = Float32(float("-inf"))
         mn = Float32(float("inf"))
         count = Int32(0)
-        for j0 in cutlass.range(c0, c1, THREADS * 4, unroll=1):
-            ss = [mS[(row, min(j0 + u * THREADS + tid, c1 - 1))] for u in range(4)]
+        retain_samples = c1 - c0 <= REGISTER_SAMPLES
+        address = mS.iterator.toint() + (cutlass.Int64(row) * cutlass.Int64(mS.layout.stride[0]) +
+                                        cutlass.Int64(c0)) * 4
+        aligned = (address & cutlass.Int64(15)) == cutlass.Int64(0)
+        cached = []
+        for group in cutlass.range_constexpr(REGISTER_SAMPLES // (THREADS * 4)):
+            j0 = c0 + group * THREADS * 4
+            ss = [Float32(float("inf")) for _ in range(4)]
+            if retain_samples & (j0 < c1):
+                pos = j0 + tid * 4
+                if aligned & (pos + Int32(4) <= c1):
+                    words = load_global_v4_b32(address + cutlass.Int64(pos - c0) * 4)
+                    ss = [bits_f32(cutlass.Uint32(words[u])) for u in range(4)]
+                else:
+                    for u in cutlass.range_constexpr(4):
+                        if pos + u < c1:
+                            ss[u] = mS[(row, pos + u)]
+                for u in cutlass.range_constexpr(4):
+                    if finite(ss[u]):
+                        mx = fmax(mx, ss[u])
+                        mn = fmin(mn, ss[u])
+                        count = count + 1
             for u in cutlass.range_constexpr(4):
-                if (j0 + u * THREADS + tid < c1) & finite(ss[u]):
-                    mx = fmax(mx, ss[u])
-                    mn = fmin(mn, ss[u])
-                    count = count + 1
-        for off in cutlass.range_constexpr(5):
-            mx = fmax(mx, cute.arch.shuffle_sync_bfly(mx, 1 << off))
-            mn = fmin(mn, cute.arch.shuffle_sync_bfly(mn, 1 << off))
-            count = count + cute.arch.shuffle_sync_bfly(count, 1 << off)
+                cached.append(ss[u])
+        if not retain_samples:
+            for j0 in cutlass.range(c0, c1, THREADS * 4, unroll=1):
+                ss = [mS[(row, min(j0 + u * THREADS + tid, c1 - 1))] for u in range(4)]
+                for u in cutlass.range_constexpr(4):
+                    if (j0 + u * THREADS + tid < c1) & finite(ss[u]):
+                        mx = fmax(mx, ss[u])
+                        mn = fmin(mn, ss[u])
+                        count = count + 1
+        mx_key = cute.arch.warp_redux_sync(ascending_key(mx), "umax")
+        mn_key = cute.arch.warp_redux_sync(ascending_key(mn), "umin")
+        count = cute.arch.warp_redux_sync(count, "add")
         if lane == 0:
-            sMax[warp] = mx
-            sMin[warp] = mn
+            sMax[warp] = score_from_ascending_key(mx_key)
+            sMin[warp] = score_from_ascending_key(mn_key)
             sCount[warp] = count
         for b in cutlass.range(tid, NSUB * NUM_BUCKETS, THREADS, unroll=1):
             sHist[b] = Int32(0)
@@ -121,14 +153,24 @@ class SeedPrep:
         # pass 2: the histogram, four sub-histograms
         my_hist = (tid // (THREADS // NSUB)) * NUM_BUCKETS
         base = sHist.iterator.toint()
-        # Four loads issued before the atomics, which would otherwise keep them one at a time.
-        for j0 in cutlass.range(c0, c1, THREADS * 4, unroll=1):
-            ss = [mS[(row, min(j0 + u * THREADS + tid, c1 - 1))] for u in range(4)]
-            for u in cutlass.range_constexpr(4):
-                if (j0 + u * THREADS + tid < c1) & finite(ss[u]):
-                    b = f32_to_i32_rz(fma_rn(neg_inv, ss[u], offset))
-                    b = min(max(b, Int32(0)), Int32(NUM_BUCKETS - 1))
-                    red_add_shared_u32(base + (my_hist + b) * 4, Int32(1))
+        if retain_samples:
+            for group in cutlass.range_constexpr(REGISTER_SAMPLES // (THREADS * 4)):
+                if c0 + group * THREADS * 4 < c1:
+                    for u in cutlass.range_constexpr(4):
+                        score = cached[group * 4 + u]
+                        if finite(score):
+                            b = f32_to_i32_rz(fma_rn(neg_inv, score, offset))
+                            b = min(max(b, Int32(0)), Int32(NUM_BUCKETS - 1))
+                            red_add_shared_u32(base + (my_hist + b) * 4, Int32(1))
+        else:
+            # Four loads issued before the atomics, which would otherwise keep them one at a time.
+            for j0 in cutlass.range(c0, c1, THREADS * 4, unroll=1):
+                ss = [mS[(row, min(j0 + u * THREADS + tid, c1 - 1))] for u in range(4)]
+                for u in cutlass.range_constexpr(4):
+                    if (j0 + u * THREADS + tid < c1) & finite(ss[u]):
+                        b = f32_to_i32_rz(fma_rn(neg_inv, ss[u], offset))
+                        b = min(max(b, Int32(0)), Int32(NUM_BUCKETS - 1))
+                        red_add_shared_u32(base + (my_hist + b) * 4, Int32(1))
         cute.arch.sync_threads()
         c = Int32(0)
         for g in cutlass.range_constexpr(NSUB):

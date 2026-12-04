@@ -39,7 +39,10 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Float32, Int32
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import cute_nvgpu as nvgpu_ir, llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cutlass_dsl import dsl_user_op
 
 from .common import (
     abs_f32,
@@ -54,6 +57,7 @@ from .common import (
     store_global_b32,
 )
 from .scan_sm100 import _RND_RN, i32_bits_to_fp32, named_barrier_sync_unaligned
+from .simt import atomic_add_shared_u32, store_shared_v4_b32
 
 BLOCK_KV = 128
 BLOCK_Q = 8
@@ -66,6 +70,30 @@ MAX_BLOCKS_BF16 = 4096  # BF16 compact tiles are twice as large: a shorter prefi
 MAX_BLOCKS_16 = 8192
 MAX_BLOCKS_16_BF16 = 2048
 NUM_W_IN_REG = 12  # 96 floats in registers + double-buffered 16-col TMEM readout -> 0 spills at 184/72 regs
+
+
+@dsl_user_op
+def _tma_address(atom, bar, *, loc=None, ip=None):
+    executable = atom.with_(tma_bar_ptr=bar, loc=loc, ip=ip)
+    address = nvgpu_ir.get_tma_desc_addr(
+        ir.Type.parse("!cute.ptr<!cute_nvgpu.tma_descriptor_tiled, generic, align<64>>"),
+        executable._trait.value, loc=loc, ip=ip,
+    )
+    raw = address.value if isinstance(address, cute.Pointer) else address
+    return cutlass.Int64(nvgpu_ir.cast_tma_desc_to_integer(cutlass.Int64.mlir_type, raw, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _gather_four_rows(dst, desc, keys, bar, *, loc=None, ip=None):
+    # Every lane issues a transfer into its own four-row slice of the tile.
+    args = (Int32(dst), cutlass.Int64(desc), *(Int32(key) for key in keys), Int32(bar.toint()))
+    llvm.inline_asm(
+        None, [arg.ir_value(loc=loc, ip=ip) for arg in args],
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes "
+        "[$0], [$1, {0, $2, $3, $4, $5}], [$6];",
+        "r,l,r,r,r,r,r", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
 
 
 def _swizzled(slot, chunk):
@@ -90,6 +118,7 @@ class RefineSm100:
         self.rows_per_wg = BLOCK_Q
         self.elem = cutlass.BFloat16 if bf16 else cutlass.Float8E4M3FN
         self.row_bytes = HEAD_DIM * (2 if bf16 else 1)
+        self.tma_gather = not bf16
         self.num_tiles_smem = 2 if (self.is16 and bf16) else NUM_TILES
         self.q_stages = 2 if self.is16 else 1
         self.max_blocks = max_blocks(bf16, block_q)
@@ -167,8 +196,19 @@ class RefineSm100:
             tmem_holding_buf: Int32
 
         num_tiles = (num_q + self.block_q - 1) // self.block_q
+        gather_atom = None
+        if cutlass.const_expr(self.tma_gather):
+            indices = cute.make_tensor(
+                cute.recast_ptr(kv.iterator, dtype=Int32), cute.make_layout(kv.shape, stride=(1, 0)),
+            )
+            layout = cute.make_composed_layout(
+                self.a_smem_layout_staged.inner, 0, cute.make_layout((4, HEAD_DIM), stride=(HEAD_DIM, 1)),
+            )
+            gather_atom, _ = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensor2DGather4G2SOp(), kv, layout, (4, HEAD_DIM), gmem_coord_tensor=indices,
+            )
         self.kernel(
-            tiled_mma, tma_atom_b, tma_tensor_b, tma_atom_w, tma_tensor_w, kv, kv_scales, mask, row_start, row_end,
+            tiled_mma, tma_atom_b, tma_tensor_b, tma_atom_w, tma_tensor_w, gather_atom, kv, kv_scales, mask, row_start, row_end,
             origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, flag, num_q, seq_len_kv, mask_blocks,
             num_splits, expected_flag, self.a_smem_layout_staged, self.b_smem_layout_staged, SharedStorage,
         ).launch(grid=(num_tiles, num_splits, 1), block=[self.threads_per_cta, 1, 1], min_blocks_per_mp=1, stream=stream)
@@ -181,6 +221,7 @@ class RefineSm100:
         mB_nkl: cute.Tensor,
         tma_atom_w: cute.CopyAtom,
         mW: cute.Tensor,
+        gather_atom: cute.CopyAtom,
         mKV: cute.Tensor,
         mScales: cute.Tensor,
         mMask: cute.Tensor,
@@ -268,6 +309,7 @@ class RefineSm100:
             )
             sGate = smem.allocate_tensor(Float32, cute.make_layout((self.block_q,)), 16)
             sWin = smem.allocate_tensor(Int32, cute.make_layout((self.block_q, 2), stride=(2, 1)), 16)
+            sCandCnt = smem.allocate_tensor(Int32, cute.make_layout((self.block_q,)), 16)
             # The survivor count, then the gather warps' totals.
             sCounts = smem.allocate_tensor(Int32, cute.make_layout((5,)), 16)
 
@@ -283,6 +325,8 @@ class RefineSm100:
                     cute.arch.mbarrier_init(empty_tmem + i, 4)
                 cute.arch.mbarrier_init_fence()
             if tidx < self.block_q:
+                if cutlass.const_expr(self.tma_gather):
+                    sCandCnt[tidx] = Int32(0)
                 row_q = query_start + tidx
                 row = min(row_q, num_q - 1)
                 sGate[tidx] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
@@ -375,19 +419,19 @@ class RefineSm100:
                 if warp_idx < 12:
                     self._gather(
                         tidx - self.num_math_threads, warp_idx - 8, lane, nb, kv_start, tile, mask_blocks, mMask, mKV,
-                        mScales, sPrefix, sTile, sMetaIdx, sMetaScale, sCounts, count_bar, full_tile, empty_tile,
+                        mScales, gather_atom, sPrefix, sTile, sMetaIdx, sMetaScale, sCounts, count_bar, full_tile, empty_tile,
                     )
             else:
                 self._run_math(
                     tidx, lane, warp_idx, tmem, tCtAcc_fake, sW, sWarpWeights, sMetaIdx, sMetaScale, sGate, sWin,
                     sCounts, q_bar, count_bar, full_tmem, empty_tmem, empty_tile, query_start, mCandVal, mCandIdx,
-                    mCandCnt,
+                    mCandCnt, sCandCnt, num_q, num_splits,
                 )
 
     @cute.jit
     def _gather(
-        self, gt, gw, lane, nb, kv_start, tile, mask_blocks, mMask, mKV, mScales, sPrefix, sTile, sMetaIdx, sMetaScale,
-        sCounts, count_bar, full_tile, empty_tile,
+        self, gt, gw, lane, nb, kv_start, tile, mask_blocks, mMask, mKV, mScales, gather_atom, sPrefix, sTile, sMetaIdx,
+        sMetaScale, sCounts, count_bar, full_tile, empty_tile,
     ):
         """Survivors per block into an exclusive prefix, then compact tiles t = gw (mod num_tiles_smem)."""
         plane0 = cutlass.Int64(2 * tile if cutlass.const_expr(self.is16) else tile)
@@ -452,15 +496,18 @@ class RefineSm100:
         if gt == 0:
             cute.arch.mbarrier_arrive(count_bar)
 
-        # Slot 32j + lane of compact tile t holds survivor 128t + 32j + lane. The next tile's keys are located while
-        # the stage is still busy with this one.
+        # The next tile's keys are located while the stage is still busy with this one.
         nt = self.num_tiles_smem
         tiles = (total + BLOCK_KV - 1) // BLOCK_KV
         tile_bytes = BLOCK_KV * self.row_bytes
         smem_base = sTile.iterator.toint()
         scale_smem = sMetaScale.iterator.toint()
+        index_smem = sMetaIdx.iterator.toint()
         kv_base = mKV.iterator.toint()
         scale_base = mScales.iterator.toint()
+        desc = None
+        if cutlass.const_expr(self.tma_gather):
+            desc = _tma_address(gather_atom, full_tile)
         if gw < nt:
             i0, i1, i2, i3 = Int32(0), Int32(0), Int32(0), Int32(0)
             if gw < tiles:
@@ -469,18 +516,33 @@ class RefineSm100:
                 s = t % nt
                 cute.arch.mbarrier_wait(empty_tile + s, (t // nt) % 2 ^ 1)
                 keys = (i0, i1, i2, i3)
-                for j in cutlass.range_constexpr(4):
-                    slot = j * 32 + lane
-                    if t * BLOCK_KV + slot < total:
-                        src = kv_base + cutlass.Int64(keys[j]) * self.row_bytes
-                        dst = smem_base + s * tile_bytes
-                        for chunk in cutlass.range_constexpr(self.row_bytes // 16):
-                            cp_async_16(dst + _swizzled(slot, chunk), src + chunk * 16)
-                        sMetaIdx[(s, slot)] = keys[j]
-                        cp_async_4(scale_smem + (s * BLOCK_KV + slot) * 4, scale_base + cutlass.Int64(keys[j]) * 4)
-                cute.arch.cp_async_commit_group()
-                cute.arch.cp_async_wait_group(0)
-                cute.arch.fence_view_async_shared()
+                dst = smem_base + s * tile_bytes
+                if cutlass.const_expr(self.tma_gather):
+                    bar = full_tile + s
+                    if lane == 0:
+                        cute.arch.mbarrier_expect_tx(bar, tile_bytes)
+                    cute.arch.sync_warp()
+                    _gather_four_rows(dst + lane * 4 * self.row_bytes, desc, keys, bar)
+                    offset = (s * BLOCK_KV + 4 * lane) * 4
+                    v0 = fp32_to_i32_bits(mScales[i0])
+                    v1 = fp32_to_i32_bits(mScales[i1])
+                    v2 = fp32_to_i32_bits(mScales[i2])
+                    v3 = fp32_to_i32_bits(mScales[i3])
+                    # Padding repeats the last valid key and is excluded by the consumer's rank check.
+                    store_shared_v4_b32(index_smem + offset, i0, i1, i2, i3)
+                    store_shared_v4_b32(scale_smem + offset, v0, v1, v2, v3)
+                else:
+                    for j in cutlass.range_constexpr(4):
+                        slot = j * 32 + lane
+                        if t * BLOCK_KV + slot < total:
+                            src = kv_base + cutlass.Int64(keys[j]) * self.row_bytes
+                            for chunk in cutlass.range_constexpr(self.row_bytes // 16):
+                                cp_async_16(dst + _swizzled(slot, chunk), src + chunk * 16)
+                            sMetaIdx[(s, slot)] = keys[j]
+                            cp_async_4(scale_smem + (s * BLOCK_KV + slot) * 4, scale_base + cutlass.Int64(keys[j]) * 4)
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(0)
+                    cute.arch.fence_view_async_shared()
                 cute.arch.sync_warp()
                 if lane == 0:
                     cute.arch.mbarrier_arrive(full_tile + s)
@@ -501,11 +563,13 @@ class RefineSm100:
 
     @cute.jit
     def _locate(self, t, lane, nb, kv_start, total, mask_base_0, mask_base_1, sPrefix):
-        """The keys of tile t's slots 32j + lane: binary search over sPrefix, then rank's bit in the block's mask."""
-        g0 = min(t * BLOCK_KV + lane, total - 1)
-        g1 = min(t * BLOCK_KV + 32 + lane, total - 1)
-        g2 = min(t * BLOCK_KV + 64 + lane, total - 1)
-        g3 = min(t * BLOCK_KV + 96 + lane, total - 1)
+        """Find each survivor's block in sPrefix, then its bit in that block's mask."""
+        base = t * BLOCK_KV + (4 * lane if cutlass.const_expr(self.tma_gather) else lane)
+        step = 1 if self.tma_gather else 32
+        g0 = min(base, total - 1)
+        g1 = min(base + step, total - 1)
+        g2 = min(base + 2 * step, total - 1)
+        g3 = min(base + 3 * step, total - 1)
         b0, b1, b2, b3 = Int32(0), Int32(0), Int32(0), Int32(0)
         length = nb
         while length > 1:
@@ -543,6 +607,7 @@ class RefineSm100:
     def _run_math(
         self, tidx, lane, warp_idx, tmem, tCtAcc_fake, sW, sWarpWeights, sMetaIdx, sMetaScale, sGate, sWin, sCounts,
         q_bar, count_bar, full_tmem, empty_tmem, empty_tile, query_start, mCandVal, mCandIdx, mCandCnt,
+        sCandCnt, num_q, num_splits,
     ):
         cute.arch.setmaxregister_increase(self.math_wg_registers)
         tmem.allocate(2 * self.num_tmem_alloc_cols)
@@ -569,6 +634,8 @@ class RefineSm100:
         slot = tTR_cC[0][0]  # the compact tile's row (TMEM lane) this thread reads
         lane_mask = (cutlass.Uint32(1) << cutlass.Uint32(lane)) - cutlass.Uint32(1)
         cap = mCandVal.layout.shape[1]
+        # With one split the CTA owns the complete candidate count for its rows.
+        use_shared_count = (num_splits == 1) if cutlass.const_expr(self.tma_gather) else cutlass.Boolean(False)
 
         w_cache = cute.make_rmem_tensor(
             cute.make_layout((self.rows_per_wg, self.num_w_in_reg), stride=(self.num_w_in_reg, 1)), Float32
@@ -641,10 +708,13 @@ class RefineSm100:
                     lane_rows = cutlass.Uint32(select_i32(lane == r, Int32(masks[r][0]), Int32(lane_rows)))
                 lane_base = Int32(0)
                 if lane_rows != cutlass.Uint32(0):
-                    lane_base = atomic_add_global_i32(
-                        mCandCnt.iterator.toint() + cutlass.Int64(query_start + row0 + lane) * 4,
-                        Int32(cute.arch.popc(lane_rows)),
-                    )
+                    hits = Int32(cute.arch.popc(lane_rows))
+                    if use_shared_count:
+                        lane_base = atomic_add_shared_u32(sCandCnt.iterator.toint() + (row0 + lane) * 4, hits)
+                    else:
+                        lane_base = atomic_add_global_i32(
+                            mCandCnt.iterator.toint() + cutlass.Int64(query_start + row0 + lane) * 4, hits,
+                        )
                 for r in cutlass.range_constexpr(self.rows_per_wg):
                     m, raw_r = masks[r]
                     if m != cutlass.Uint32(0):
@@ -661,6 +731,8 @@ class RefineSm100:
                                     mCandIdx.iterator.toint() + (out_row * mCandIdx.layout.stride[0] + pos) * 4, kv_idx
                                 )
         cute.arch.barrier(barrier_id=2, number_of_threads=self.num_math_threads)
+        if use_shared_count & (tidx < self.block_q) & (query_start + tidx < num_q):
+            mCandCnt[query_start + tidx] = sCandCnt[tidx]
         tmem.relinquish_alloc_permit()
         tmem.free(tmem_ptr)
 

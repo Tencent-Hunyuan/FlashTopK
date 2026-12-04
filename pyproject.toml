@@ -47,5 +47,8 @@ version = { attr = "flashtopk.__version__" }
 [tool.setuptools.packages.find]
 include = ["flashtopk*"]
 
+[tool.setuptools.package-data]
+"flashtopk.kernels" = ["*.cu", "*.cubin"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

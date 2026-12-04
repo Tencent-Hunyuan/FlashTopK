@@ -131,34 +131,40 @@ def _plan_kernel(
     H: tl.constexpr,
     R: tl.constexpr,
     S: tl.constexpr,
+    ACT_S: tl.constexpr,
     G: tl.constexpr,
     BF16: tl.constexpr,  # bf16 operands: the aggregate as two bf16 rows (scale 1)
     LAYOUT: tl.constexpr,  # the operand's layout (_operand_row)
     HOIST_K: tl.constexpr,  # hoist shared k_samples/cols outside persistent row loop (big win on BF16)
+    FINISH: tl.constexpr,  # SM100 FP8 finish pass skips the rows already written by the estimate.
 ):
-    if gated != 0:
+    if FINISH:
+        if tl.load(FLAG) != 1:
+            return
+    elif gated != 0:
         if tl.load(FLAG) != target_flag:
             return
     d = tl.arange(0, 128)
     s = tl.arange(0, S)
+    act_s = tl.arange(0, ACT_S) * (S // ACT_S) + (S // ACT_S) // 2
     n_progs = tl.num_programs(0).to(tl.int64)
     pid_start = tl.program_id(0).to(tl.int64)
     if HOIST_K:
-        k8_h = tl.load(KS + s[:, None] * 128 + d[None, :])
-        cols_h = tl.load(COLS + s)
+        k8_h = tl.load(KS + act_s[:, None] * 128 + d[None, :])
+        cols_h = tl.load(COLS + act_s)
     for pid in range(pid_start, total_pids.to(tl.int64), n_progs):
         row = pid
-        if estimate != 0:
+        if not FINISH and estimate != 0:
             row = (pid // G) * (G * stride) + pid % G
         est_row = _estimate_row(row, G, stride)
-        skip = (gated != 0) & (skip_est != 0) & est_row
+        skip = est_row if FINISH else (gated != 0) & (skip_est != 0) & est_row
         if not skip:
-            if (estimate != 0) & (row >= num_q):
+            if not FINISH and (estimate != 0) & (row >= num_q):
                 # A group's rows past the call: no samples, so they leave the group's union alone.
                 pad_slot = (row // (G * stride)) * G + row % G
                 tl.store(EST + pad_slot * (S // 16) + tl.arange(0, S // 16), tl.zeros([S // 16], dtype=tl.int32))
             if row >= num_q:
-                if (write_plan != 0) & (row < padded):
+                if (FINISH or write_plan != 0) and row < padded:
                     c = tl.arange(0, H)
                     has_lin: tl.constexpr = (LAYOUT == 1) and not (BF16 and (R + 2 == 24))
                     wcols = (R + 4) if has_lin else (R + 2)
@@ -176,8 +182,8 @@ def _plan_kernel(
                     k8 = k8_h
                     cols = cols_h
                 else:
-                    k8 = tl.load(KS + s[:, None] * 128 + d[None, :])
-                    cols = tl.load(COLS + s)
+                    k8 = tl.load(KS + act_s[:, None] * 128 + d[None, :])
+                    cols = tl.load(COLS + act_s)
                 ks = tl.load(STARTS + row)
                 ke = tl.load(ENDS + row)
                 inwin = (cols >= ks) & (cols < ke)
@@ -202,9 +208,13 @@ def _plan_kernel(
 
                 wt = tl.where(kept, w, 0.0)
                 e = tl.sum(tl.zeros([H], dtype=tl.float32), axis=0)
-                if tl.sum(omit_pos.to(tl.int32), axis=0) > 0:
-                    qb = q8.to(tl.bfloat16)
-                    gram = tl.dot(qb, tl.trans(qb))  # [H, H]
+                omit_pos_count = tl.sum(omit_pos.to(tl.int32), axis=0)
+                if omit_pos_count > 0:
+                    if FINISH:
+                        gram = tl.dot(q8, tl.trans(q8))  # [H, H]
+                    else:
+                        qb = q8.to(tl.bfloat16)
+                        gram = tl.dot(qb, tl.trans(qb))
                     gain = tl.where(
                         kept[None, :],
                         tl.maximum(gram, 0.0) * tl.maximum(gram, 0.0) / tl.maximum(qn * qn, 1e-30)[None, :],
@@ -225,12 +235,23 @@ def _plan_kernel(
                     v = tl.where(omit_pos[:, None], w[:, None] * (q - alpha[:, None] * q_anchor), 0.0)
                     vn = tl.sqrt(tl.sum(v * v, axis=1))
                     e_sep = tl.sum(vn, axis=0)
-                    v0 = v.to(tl.bfloat16)
-                    v1 = (v - v0.to(tl.float32)).to(tl.bfloat16)
-                    gv01 = tl.dot(v0, tl.trans(v1))
-                    gv = tl.dot(v0, tl.trans(v0)) + (gv01 + tl.trans(gv01))
-                    e_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + 2.0**-12 * e_sep * e_sep)
-                    e = tl.minimum(e_sep, e_joint)
+                    # A single residual is already bounded by its own norm.
+                    e = e_sep
+                    if not FINISH or omit_pos_count > 1:
+                        v0 = v.to(tl.bfloat16)
+                        gv = tl.dot(v0, tl.trans(v0))
+                        if not FINISH:
+                            v1 = (v - v0.to(tl.float32)).to(tl.bfloat16)
+                            gv01 = tl.dot(v0, tl.trans(v1))
+                            gv = gv + (gv01 + tl.trans(gv01))
+                        e_joint = tl.sqrt(
+                            tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + 2.0**-12 * e_sep * e_sep
+                        )
+                        if FINISH:
+                            # ReLU is 1-Lipschitz. Twice BF16 unit roundoff times e_sep
+                            # bounds rounding of normal residuals. The absolute term covers subnormals.
+                            e_joint += 2.0**-7 * e_sep + 2.0**-120
+                        e = tl.minimum(e_sep, e_joint)
 
                 # The negative aggregate as two rows of the operand type: the high part and its rounding error, over
                 # power-of-two scales for FP8 (scale 1 for BF16, whose range is FP32's).
@@ -279,10 +300,14 @@ def _plan_kernel(
                     allow = (e + quant) * (1.0 + 2.0**-20) + rounding * mass
                 allow = tl.where(allow < float("inf"), allow, float("inf"))
 
-                if est_row:
-                    if not HOIST_K:
-                        k8 = tl.load(KS + s[:, None] * 128 + d[None, :])
-                    dots = tl.dot(q8, tl.trans(k8))  # [H, S]
+                if not FINISH and est_row:
+                    if HOIST_K and ACT_S == S:
+                        k_est, inwin_est = k8, inwin
+                    else:
+                        k_est = tl.load(KS + s[:, None] * 128 + d[None, :])
+                        cols_est = tl.load(COLS + s)
+                        inwin_est = (cols_est >= ks) & (cols_est < ke)
+                    dots = tl.dot(q8, tl.trans(k_est))  # [H, S]
                     reduced = tl.sum(wt[:, None] * tl.maximum(dots, 0.0), axis=0) - tl.maximum(
                         tl.sum(agg[:, None] * dots, axis=0), 0.0)
                     bound = tl.load(KSCALE + s) * reduced + allow * tl.load(KNSC + s)
@@ -294,13 +319,13 @@ def _plan_kernel(
                                     -float("inf"))
                     est_slot = (row // (G * stride)) * G + row % G
                     bit = (tl.arange(0, 32).to(tl.int64))[None, :]
-                    win_words = tl.sum(tl.reshape(inwin.to(tl.int64), [S // 32, 32]) << bit, axis=1)
-                    pass_words = tl.sum(tl.reshape((inwin & (bound > gate)).to(tl.int64), [S // 32, 32]) << bit, axis=1)
+                    win_words = tl.sum(tl.reshape(inwin_est.to(tl.int64), [S // 32, 32]) << bit, axis=1)
+                    pass_words = tl.sum(tl.reshape((inwin_est & (bound > gate)).to(tl.int64), [S // 32, 32]) << bit, axis=1)
                     w8 = tl.arange(0, S // 32)
                     tl.store(EST + est_slot * (S // 16) + w8, win_words.to(tl.uint32).to(tl.int32, bitcast=True))
                     tl.store(EST + est_slot * (S // 16) + S // 32 + w8, pass_words.to(tl.uint32).to(tl.int32, bitcast=True))
 
-                if write_plan != 0:
+                if FINISH or write_plan != 0:
                     slot = tl.where(kept, rank, R)
                     w_stride = (R + 6) if has_lin else (R + 2)
                     tl.store(QS + _operand_row(row, slot, LAYOUT, R + 2, has_lin)[:, None] * 128 + d[None, :], q8, mask=kept[:, None])
@@ -427,13 +452,16 @@ class _Plan:
             grid = min(total_pids, 8 * sms)
         else:
             grid = total_pids
+        finish = c == PRUNE_COLUMNS and not self.bf16 and flag is not None and skip_est
+        act_samples = 64 if finish else _PLAN_SAMPLES
+        specialize_finish = finish and self.layout == 1 and not estimate and write_plan and target_flag == 1
         _plan_kernel[(grid,)](
             q, weights, self.k_samples, self.s_samples, self.knsc_samples, self.cols, ks, ke, origin, inv_delta,
             th_bucket, q_view, w_view, self.allowance, est_buf, ks if flag is None else flag,
             num_q, self.padded, total_pids, SCREEN_ROUNDING + _PLAN_ROUNDING, int(estimate), int(flag is not None),
             estimate_stride(num_q), target_flag, int(skip_est), int(write_plan),
-            H=q.shape[1], R=c - 2, S=_PLAN_SAMPLES, G=EST_GROUP, BF16=self.bf16,
-            LAYOUT=self.layout, HOIST_K=hoist_k, num_warps=4, num_stages=1,
+            H=q.shape[1], R=c - 2, S=_PLAN_SAMPLES, ACT_S=act_samples, G=EST_GROUP, BF16=self.bf16,
+            LAYOUT=self.layout, HOIST_K=hoist_k, FINISH=specialize_finish, num_warps=4, num_stages=1,
         )
 
     def scales_or(self, kv: torch.Tensor) -> torch.Tensor:
@@ -494,6 +522,8 @@ PRUNE_COSTS = {
     ("B200", "bf16"): (0.1581, 0.5606, 1.8229),
     ("B200", "fp8", 24): (0.0961, 0.8150, 1.7720),
     ("B200", "bf16", 24): (0.0901, 0.8073, 1.9511),
+    ("L20A", "fp8"): (0.13, 0.44, 2.30),
+    ("L20A", "fp8", 24): (0.0961, 1.0, 1.7720),
     ("GB300", "fp8"): (0.0162, 0.6059, 2.2516),
     ("GB300", "bf16"): (0.0618, 0.6000, 2.0606),
     ("GB300", "fp8", 24): (0.0387, 0.8690, 1.7092),
@@ -517,7 +547,11 @@ def adaptive_eligible(q: torch.Tensor, seq_len_kv: int) -> bool:
 
 def three_way_eligible(q: torch.Tensor, seq_len_kv: int) -> bool:
     """Whether SM100 adaptive pruning evaluates both 16-col and 24-col bounds."""
-    return seq_len_kv >= THREE_WAY_MIN_KEYS and launch.arch(q) == 10
+    if seq_len_kv < THREE_WAY_MIN_KEYS or launch.arch(q) != 10:
+        return False
+    p, c, b = prune_costs(q.device.index, q.dtype == torch.bfloat16, PRUNE_COLS_24)
+    # The 24-column path must cost strictly less than the scan even with zero survivors.
+    return c < 1.0 or p < 0.0 or b < 0.0
 
 
 @functools.lru_cache(maxsize=None)

@@ -303,7 +303,7 @@ def _refine_sm100(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_del
     num_q, seq_len_kv = q.shape[0], kv.shape[0]
     bf16 = kv_scales is None
     mask_blocks = mask.shape[1]
-    bq = PRUNE_BLOCK_Q if (block_q == PRUNE_BLOCK_Q and seq_len_kv >= 256 * 1024) else REFINE_BLOCK_Q
+    bq = PRUNE_BLOCK_Q if (bf16 and block_q == PRUNE_BLOCK_Q and seq_len_kv >= 256 * 1024) else REFINE_BLOCK_Q
     min_splits = math.ceil(mask_blocks / refine_max_blocks(bf16, bq))
     flag_t = ks[:1] if flag is None else flag
     _compile_refine_sm100(bf16, bq)(
@@ -670,11 +670,12 @@ def seed_prep(sample, ks, ke, col_lo, col_hi, topk: int, slack_topk: float, k_mi
 
 
 @functools.cache
-def _compile_select(topk: int, source: int, write_scores: bool = True, has_gate: bool = False):
-    rows, cap, slots, out_rows = (cute.sym_int() for _ in range(4))
+def _compile_select(topk: int, source: int, write_scores: bool = True, has_gate: bool = False,
+                    record_failed_rows: bool = False):
+    rows, cap, slots, out_rows, bad_cap = (cute.sym_int() for _ in range(5))
     vec = (rows,)
     return cute.compile(
-        Select(topk, source, write_scores=write_scores, has_gate=has_gate),
+        Select(topk, source, write_scores=write_scores, has_gate=has_gate, record_failed_rows=record_failed_rows),
         make_fake_tensor(Float32, (rows, cap)),
         make_fake_tensor(Int32, (rows, cap)),
         make_fake_tensor(Int32, vec),
@@ -687,7 +688,7 @@ def _compile_select(topk: int, source: int, write_scores: bool = True, has_gate:
         make_fake_tensor(Float32, (out_rows, topk)),
         make_fake_tensor(Int32, (out_rows, topk)),
         make_fake_tensor(cutlass.Int64, (HEALTH_WORDS,)),
-        make_fake_tensor(Int32, (RECOVERY_ROWS,)),
+        make_fake_tensor(Int32, (bad_cap,)),
         Int32(0),
         Int32(0),
         Int32(0),
@@ -705,10 +706,12 @@ def _unused_health(device_index: int) -> Tuple[torch.Tensor, torch.Tensor]:
 
 def select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_rows, stats: bool = False,
            write_scores: bool = True,
-           gate: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None) -> None:
+           gate: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+           failed_rows: Optional[torch.Tensor] = None) -> None:
     """Each row's exact top-k of its candidates into scores / indices in canonical order (score descending, index
     ascending; -inf / -1 padding last), accumulating the call's health and recording its first bad rows.
-    Passing calibrated ``gate=(origin, inv_delta, th_bucket)`` enables the 1-pass FP32-log fast path."""
+    Passing calibrated ``gate=(origin, inv_delta, th_bucket)`` enables the 1-pass FP32-log fast path. With
+    ``failed_rows``, the selector also stores each failed row's index at its row position and -1 otherwise."""
     if gate is not None:
         origin, inv_delta, th_bucket = gate
         if (origin.shape[0] != cand_val.shape[0] or inv_delta.shape[0] != cand_val.shape[0]
@@ -719,8 +722,9 @@ def select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_ro
         origin = inv_delta = cand_cnt.view(torch.float32)
         th_bucket = cand_cnt
         has_gate = False
-    _compile_select(scores.shape[1], CANDIDATES, write_scores, has_gate)(
-        cand_val, cand_idx, cand_cnt, ks, ke, cand_cnt, origin, inv_delta, th_bucket, scores, indices, health,
+    recovery_map = cand_cnt if failed_rows is None else failed_rows
+    _compile_select(scores.shape[1], CANDIDATES, write_scores, has_gate, failed_rows is not None)(
+        cand_val, cand_idx, cand_cnt, ks, ke, recovery_map, origin, inv_delta, th_bucket, scores, indices, health,
         bad_rows, cand_val.shape[0], 1, int(stats),
     )
 
@@ -810,7 +814,7 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
         _compile_decide(True, True)
     _compile_seed_prep()
     for write_scores in (False, True):
-        _compile_select(topk, CANDIDATES, write_scores, True)
+        _compile_select(topk, CANDIDATES, write_scores, True, True)
     for source in (DENSE, STAGED):
         _compile_select(topk, source, True, False)
     _compile_triage(words_per_head, arch_major == 9)

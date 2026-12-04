@@ -498,7 +498,8 @@ class PruneSm100:
                     q_pipeline.consumer_wait(q_cons)
                     if cutlass.const_expr(self.is_16):
                         tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
-                        step = Int32(0)
+                        ts = Int32(0)
+                        tph = Int32(0)
                         nstages = self.num_tmem_stages
                         for _t in cutlass.range(num_outer, unroll=1):
                             ready = kv_pipeline.consumer_try_wait(kv_cons)
@@ -507,8 +508,6 @@ class PruneSm100:
                             for half in cutlass.range_constexpr(2):
                                 a_slice = 2 * kv_stage + half
                                 for g in cutlass.range_constexpr(2):
-                                    ts = step % nstages
-                                    tph = (step // nstages) % 2
                                     cute.arch.mbarrier_wait(empty_tmem + ts, tph ^ 1)
                                     acc = tCtAcc_base[(None, None, None, ts)]
                                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -519,7 +518,9 @@ class PruneSm100:
                                         tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                                     with cute.arch.elect_one():
                                         tcgen05.commit(full_tmem + ts)
-                                    step = step + 1
+                                    wrap = ts == nstages - 1
+                                    ts = select_i32(wrap, Int32(0), ts + 1)
+                                    tph = tph ^ Int32(wrap)
                             kv_cons.advance()
                     else:
                         acc_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)[(None, None, None, 0)]
@@ -982,13 +983,12 @@ class PruneSm100:
 
         if cutlass.const_expr(self.is_16):
             nstages = self.num_tmem_stages
-            step = warpgroup_idx
+            ts = warpgroup_idx
+            tph = Int32(0)
             for t in cutlass.range(num_outer, unroll=1):
                 kv_stage = kv_cons.index
                 for half in cutlass.range_constexpr(2):
                     j = 2 * t + half
-                    ts = step % nstages
-                    tph = (step // nstages) % 2
                     cute.arch.mbarrier_wait(full_tmem + ts, tph)
                     cute.arch.sync_warp()
                     tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, ts)]
@@ -1006,7 +1006,9 @@ class PruneSm100:
                         tTR_tAcc, tiled_copy_t2r, tTR_rAcc, tTR_rAcc2, w_reg, pm, sPair, sWin, mMask, warpgroup_idx,
                         empty_tmem, ts, None, None,
                     )
-                    step = step + 2
+                    wrap = ts >= nstages - 2
+                    ts = select_i32(wrap, ts + 2 - nstages, ts + 2)
+                    tph = tph ^ Int32(wrap)
         else:
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, 0)]
             umma_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
