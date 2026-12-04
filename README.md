@@ -1,9 +1,9 @@
-![FlashTopK, Tencent Hy](assets/banner.png)
+![FlashTopK, Tencent Hy](https://raw.githubusercontent.com/Tencent-Hunyuan/FlashTopK/main/assets/banner.png)
 
 # FlashTopK: Fast Fused Top-k Selection for Sparse Attention Training and Inference
 
 <p align="center">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache%202.0-blue"></a>
+  <a href="https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache%202.0-blue"></a>
   <a href="https://arxiv.org/abs/2610.32057"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2610.32057-b31b1b"></a>
 </p>
 
@@ -21,7 +21,7 @@ On a full prefill, FlashTopK is 1.7-3.3x faster than dense scoring + FlashInfer 
 - **Robust:** stays fast on trained and untrained indexers. Adaptive key pruning decides per call whether to skip keys by a score bound.
 - **Exact:** the true top-k. Rows the sampled threshold misses are rescored on the GPU.
 - **Deterministic:** the same bits on every run. Ties at the k-th score keep the smallest key indices.
-- **CP-compatible:** each row's threshold comes from a strided sample of its own window, so [context parallelism](docs/api.md#training-and-context-parallelism) needs no selection from another rank.
+- **CP-compatible:** each row's threshold comes from a strided sample of its own window, so [context parallelism](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/docs/api.md#training-and-context-parallelism) needs no selection from another rank.
 
 ## Support
 
@@ -29,7 +29,7 @@ On a full prefill, FlashTopK is 1.7-3.3x faster than dense scoring + FlashInfer 
 |---|---|---|---|
 | Token-level selection, as in [DeepSeek Sparse Attention (DSA)](https://arxiv.org/abs/2512.02556) | [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1), [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2), [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3), [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash), [Hy4-preview](https://huggingface.co/tencent/Hy4-preview): indexers of 32 heads × 128 | NVIDIA Hopper (SM90): H800, H20, H100, H200; NVIDIA SM100 and SM103 | FP8 or BF16, `topk` up to 4096 |
 
-[Hardware and model support](docs/hardware.md) lists which GPUs are tuned.
+[Hardware and model support](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/docs/hardware.md) lists which GPUs are tuned.
 
 ## Getting started
 
@@ -38,7 +38,13 @@ On a full prefill, FlashTopK is 1.7-3.3x faster than dense scoring + FlashInfer 
 FlashTopK needs Python 3.10+, PyTorch 2.6+, Triton 3.3+ and CuTe DSL (`nvidia-cutlass-dsl`) 4.5+. SM100 GPUs also need a CUDA 12.8+ driver.
 
 ```bash
-pip install -e .            # torch >= 2.6, triton >= 3.3, nvidia-cutlass-dsl >= 4.5, apache-tvm-ffi
+pip install flashtopk       # torch >= 2.6, triton >= 3.3, nvidia-cutlass-dsl >= 4.5, apache-tvm-ffi
+```
+
+Or install from source:
+
+```bash
+pip install -e .
 pip install -e .[test]      # pytest for the test suite
 ```
 
@@ -81,25 +87,25 @@ torch.ops.flashtopk.select(...)                                             # se
 flashtopk.windows_from_cu_seqlens(cu_seqlens_q, cu_seqlens_k)               # causal windows of packed sequences
 ```
 
-The [API reference](docs/api.md) covers every argument, the workspace, `last_info`, configuration and training with context parallelism.
+The [API reference](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/docs/api.md) covers every argument, the workspace, `last_info`, configuration and training with context parallelism.
 
 ## Performance
 
-Speedup of one full prefill (query rows = keys = the sequence length) over dense scoring + FlashInfer top-k on H800, with FP8 or BF16 operands. The [performance report](docs/performance.md) has H20 and SM100 as well.
+Speedup of one full prefill (query rows = keys = the sequence length) over dense scoring + FlashInfer top-k on H800, with FP8 or BF16 operands. The [performance report](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/docs/performance.md) has H20 and SM100 as well.
 
 ### Trained indexer
 
-<p align="center"><img src="assets/performance_trained_h800.png" alt="FlashTopK against public top-k selectors on a trained indexer, H800" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Tencent-Hunyuan/FlashTopK/main/assets/performance_trained_h800.png" alt="FlashTopK against public top-k selectors on a trained indexer, H800" width="100%"></p>
 
 FlashTopK is the fastest at every length, and its lead grows with the length.
 
 ### Untrained indexer
 
-<p align="center"><img src="assets/performance_untrained_h800.png" alt="FlashTopK against public top-k selectors on an untrained indexer, H800" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Tencent-Hunyuan/FlashTopK/main/assets/performance_untrained_h800.png" alt="FlashTopK against public top-k selectors on an untrained indexer, H800" width="100%"></p>
 
 The score bound skips few keys, so FlashTopK mostly scans; it still leads at every length.
 
-The [performance report](docs/performance.md) describes the setup and the methods compared. It also has the results on random indexer weights and keys. [`reproduce/`](reproduce/README.md) provides pinned setup, inputs, comparison benchmarks and scripts to regenerate the figures.
+The [performance report](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/docs/performance.md) describes the setup and the methods compared. It also has the results on random indexer weights and keys. [`reproduce/`](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/reproduce/README.md) provides pinned setup, inputs, comparison benchmarks and scripts to regenerate the figures.
 
 ## Roadmap
 
@@ -109,11 +115,11 @@ The [performance report](docs/performance.md) describes the setup and the method
 
 ## License
 
-FlashTopK is released under the Apache License 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for details.
+FlashTopK is released under the Apache License 2.0. See [`LICENSE`](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/LICENSE) and [`NOTICE`](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/NOTICE) for details.
 
 ## Acknowledgments
 
-FlashTopK builds on [FlashInfer](https://github.com/flashinfer-ai/flashinfer) and [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) (the SM100 scan pipeline, which the pruning and refine kernels share), [LiteTopK](https://github.com/Heisenberg-Yin/LiteTopK) (gate calibration and candidate selection) and [DoSA](https://arxiv.org/abs/2610.13990) (the score bound of key pruning). [`NOTICE`](NOTICE) lists the files each part derives from.
+FlashTopK builds on [FlashInfer](https://github.com/flashinfer-ai/flashinfer) and [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) (the SM100 scan pipeline, which the pruning and refine kernels share), [LiteTopK](https://github.com/Heisenberg-Yin/LiteTopK) (gate calibration and candidate selection) and [DoSA](https://arxiv.org/abs/2610.13990) (the score bound of key pruning). [`NOTICE`](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/NOTICE) lists the files each part derives from.
 
 ## Citation
 
