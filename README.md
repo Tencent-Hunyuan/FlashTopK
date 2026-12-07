@@ -35,7 +35,7 @@ On a full prefill, FlashTopK is 1.7-3.3x faster than dense scoring + FlashInfer 
 
 ### Install
 
-FlashTopK needs Python 3.10+, PyTorch 2.6+, Triton 3.3+ and CuTe DSL (`nvidia-cutlass-dsl`) 4.5+. SM100 GPUs also need a CUDA 12.8+ driver.
+The CUDA backend needs Python 3.10+, PyTorch 2.6+, Triton 3.3+ and CuTe DSL (`nvidia-cutlass-dsl`) 4.5+. SM100 GPUs also need a CUDA 12.8+ driver.
 
 ```bash
 pip install flashtopk       # torch >= 2.6, triton >= 3.3, nvidia-cutlass-dsl >= 4.5, apache-tvm-ffi
@@ -44,9 +44,33 @@ pip install flashtopk       # torch >= 2.6, triton >= 3.3, nvidia-cutlass-dsl >=
 Or install from source:
 
 ```bash
-pip install -e .
-pip install -e .[test]      # pytest for the test suite
+pip install -e '.[cuda]'       # NVIDIA kernels and their dependencies
+pip install -e '.[cuda,test]'  # CUDA dependencies and pytest
 ```
+
+### Experimental Ascend backend
+
+An experimental BF16/FP8 backend is available for Ascend using Triton Ascend and
+`torch_npu`, without importing or installing CuTe. It supports the same
+32-head, 128-dimensional indexer and contiguous key windows. The default
+`FLASHTOPK_ASCEND_MODE=auto` chooses short dense selection when pruning is
+effectively off and `L <= min(8192, 16 * topk, key_block, 2 * candidate_cap)`,
+and candidate selection with recovery otherwise; explicit `exact`/`candidate`
+modes remain available. Device-side integer pair selection supports lengths up
+to `2**31 - 1`. Conservative 16/24-column score bounds support `off`, `always`
+and device-adaptive pruning, with unpruned candidate recovery.
+FP8 defaults to `FLASHTOPK_ASCEND_FP8_MODE=native` on the targeted 950DT stack;
+`decode` retains BF16 compatibility arithmetic with preallocated decode buffers.
+Native `MMAD.e4m3e4m3` instructions are confirmed by the capability probe.
+Per-key FP32 scales apply after the weighted head reduction. A planned `run()`
+keeps window checks and dispatch on device; `run_checked()`/`check_status()`
+explicitly synchronize to report invalid windows. NPUGraph replay is validated
+in `GLOBAL` and `RELAXED` modes on 950DT, using native SIMT atomics for window
+and statistics control. Fullgraph compilation with `npugraph_ex` also passes
+strict `GLOBAL` capture; other compiler backends have separate support limits.
+Performance tuning and capture/workspace requirements are Ascend-specific;
+the NVIDIA performance figures do not characterize this backend.
+See [Ascend setup, tests and benchmarks](docs/ascend.md).
 
 ### Quick start
 

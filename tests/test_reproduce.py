@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -86,6 +87,8 @@ def test_report_checks_digest_without_dense_baseline(modules, tmp_path, monkeypa
 
 def test_benchmark_retries_only_failed_calls(modules, tmp_path, monkeypatch):
     bench, _, records = modules
+    # This is a mocked control-flow test, not a CUDA dependency test.
+    monkeypatch.setitem(sys.modules, "cutlass", types.SimpleNamespace(__version__="mock"))
     calls = []
     broken = {"bad.pt"}
 
