@@ -13,9 +13,9 @@
 # limitations under the License.
 #
 # Modified by the FlashTopK authors (2026): unified SM100 pruning kernel supporting
-#   * 16-col (FP8/BF16, R=14): 16 rows/CTA row-split over shared 256-key KV tiles (4/2 KV stages),
-#     3-stage TMEM ring (N=144, 3 x 144 = 432 <= 512 cols), lossless linear-term upper-bound
-#     reduction (0 ReLU ops), all-register weights & pair metadata, double-buffered TMEM readout.
+#   * 16-col (FP8/BF16, R=14): 16 rows/CTA row-split over shared 256-key KV tiles (4/2 KV stages).
+#     FP8 uses the linear decomposition with a 3-stage N=144 TMEM ring. BF16 packs all 14 retained
+#     heads plus both aggregates (agg_hi, agg_lo) into a single N=256 UMMA with a 2-stage TMEM ring.
 #   * 24-col FP8 (R=22): 16 rows/CTA row-split over shared 128-key KV tiles (8 KV stages, halving
 #     KV HBM traffic), lossless linear-term reduction (N=208, 0 ReLU ops), 2 x 256 TMEM cols,
 #     double-buffered 16-col TMEM readout, 104 register-cached weights (0 spills).
@@ -56,7 +56,7 @@ TMEM_TOTAL_COLS = 512
 class PruneSm100:
     """SM100 score-upper-bound pruning kernel parameterized by ``bf16`` and ``cols`` (16 or 24).
 
-    When ``use_lin`` is enabled (16-col FP8/BF16 and 24-col FP8), each row's retained heads' ReLU
+    When ``use_lin`` is enabled (16-col and 24-col FP8), each row's retained heads' ReLU
     sum is split algebraically as
 
         sum_{c < R} wt_c relu(x_c) = sum_{c < R} (wt_c / 2) |x_c| + q_lin . k,
@@ -77,22 +77,29 @@ class PruneSm100:
         self.cols = cols
         self.is_16 = cols == COLS
         self.row_split = not (bf16 and cols == COLS_24)
-        self.use_lin = self.row_split
-        self.retained = cols - 2  # 14 or 22
+        self.use_lin = not bf16
+        self.compact_bf16 = bf16 and self.is_16
+        self.retained = cols - 2  # always full 14 or 22 retained heads (zero bound loosening)
         self.block_q = 16 if self.row_split else 8
         self.rows_per_wg = 8
         self.pairs_per_wg = 4
-        self.q_stages = 2 if self.row_split else 1
-        self.q_cols = cols + (2 if self.use_lin else 0)  # 18, 26, or 24
-        self.w_cols = 20 if self.is_16 else (28 if self.use_lin else 24)  # 16B TMA aligned
-        self.N = self.rows_per_wg * cols + (16 if self.use_lin else 0)  # 144, 208, or 192
+        self.q_stages = 2 if self.row_split and not self.compact_bf16 else 1
+        self.q_cols = cols + (2 if self.use_lin else 0)
+        self.w_cols = cols + (4 if self.use_lin else 0)
+        # compact_bf16 packs all 16 rows x 16 cols (14 retained + agg_hi + agg_lo) into 1 UMMA: N=256, 2x256 TMEM.
+        self.N = (
+            self.block_q * self.cols
+            if self.compact_bf16
+            else self.rows_per_wg * cols + (16 if self.use_lin else 0)
+        )
         self.tile_kv = SPLIT_KV if self.is_16 else BLOCK_KV
+        self.norm_index = 0 if bf16 else 1
         self.num_kv_stages = (2 if bf16 else NUM_KV_STAGES) if self.is_16 else (2 if bf16 else NUM_KV_STAGES_24)
         self.a_stages = (2 * self.num_kv_stages) if self.is_16 else self.num_kv_stages
-        self.num_tmem_stages = 3 if self.is_16 else 1
+        self.num_tmem_stages = (2 if bf16 else 3) if self.is_16 else 1
         self.lin_chunk = 8 if self.is_16 else 12
         self.chunks_per_pair = 2 if self.is_16 else 3
-        self.pair_floats = 12 if self.is_16 else (2 * self.q_cols + 4)  # 12, 56, or 52
+        self.pair_floats = (4 if self.compact_bf16 else 12) if self.is_16 else (2 * self.q_cols + 4)
         self.num_w_reg = 28 if (self.is_16 or not self.use_lin) else NUM_W_REG_24
         self.kv_mbar_count = self.num_kv_stages * (2 if self.row_split else 4)
         self.tmem_mbar_count = (2 * self.num_tmem_stages) if self.is_16 else 4
@@ -187,16 +194,22 @@ class PruneSm100:
         tma_atom_w, tma_tensor_w = cpasync.make_tiled_tma_atom(
             tma_load_op, w_prune, w_layout, (self.block_q, self.w_cols)
         )
-        tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
-            tma_load_op, kv_scales, cute.make_layout((self.tile_kv,)), (self.tile_kv,)
-        )
         tma_atom_n, tma_tensor_n = cpasync.make_tiled_tma_atom(
             tma_load_op, knsc, cute.make_layout((self.tile_kv,)), (self.tile_kv,)
         )
+        if cutlass.const_expr(self.bf16):
+            tma_atom_s, tma_tensor_s = tma_atom_n, tma_tensor_n
+        else:
+            tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
+                tma_load_op, kv_scales, cute.make_layout((self.tile_kv,)), (self.tile_kv,)
+            )
         self.num_q_tma_bytes = (
             self.q_stages * cute.size_in_bytes(b.element_type, b_smem_single) + self.block_q * self.w_cols * 4
         )
-        self.num_kv_tma_bytes = self.tile_kv * HEAD_DIM * (a.element_type.width // 8) + 2 * self.tile_kv * 4
+        self.num_kv_tma_bytes = (
+            self.tile_kv * HEAD_DIM * (a.element_type.width // 8)
+            + (0 if self.compact_bf16 else self.norm_index + 1) * self.tile_kv * 4
+        )
 
         @cute.struct
         class SharedStorage:
@@ -218,6 +231,7 @@ class PruneSm100:
             tma_tensor_s,
             tma_atom_n,
             tma_tensor_n,
+            knsc,
             row_start,
             row_end,
             origin,
@@ -257,6 +271,7 @@ class PruneSm100:
         mS: cute.Tensor,
         tma_atom_n: cute.CopyAtom,
         mN: cute.Tensor,
+        mNorm: cute.Tensor,
         mRowStart: cute.Tensor,
         mRowEnd: cute.Tensor,
         mOrigin: cute.Tensor,
@@ -296,18 +311,26 @@ class PruneSm100:
         cover_hi = seq_len_kv
         has_work = cutlass.Boolean(False)
         if flag_ok:
-            for r in cutlass.range_constexpr(self.block_q):
-                row = query_start + r
-                s = seq_len_kv
-                e = Int32(0)
-                if row < num_q:
-                    s = max(min(mRowStart[row], seq_len_kv), split_lo)
-                    e = min(min(mRowEnd[row], seq_len_kv), split_hi)
-                nonempty = e > s
-                range_lo = min(range_lo, select_i32(nonempty, s, seq_len_kv))
-                range_hi = max(range_hi, select_i32(nonempty, e, 0))
-                cover_lo = max(cover_lo, select_i32(nonempty, s, seq_len_kv))
-                cover_hi = min(cover_hi, select_i32(nonempty, e, 0))
+            lane = cute.arch.lane_idx()
+            in_group = lane < self.block_q
+            row = query_start + lane
+            start = seq_len_kv
+            end = Int32(0)
+            if in_group & (row < num_q):
+                start = max(min(mRowStart[row], seq_len_kv), split_lo)
+                end = min(min(mRowEnd[row], seq_len_kv), split_hi)
+            nonempty = end > start
+            range_lo = cute.arch.make_warp_uniform(
+                cute.arch.warp_redux_sync(select_i32(nonempty, start, seq_len_kv), "min")
+            )
+            range_hi = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(select_i32(nonempty, end, 0), "max"))
+            # Lanes outside the group are neutral. Empty rows inside it disable the interior shortcut.
+            cover_lo = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(
+                select_i32(nonempty, start, select_i32(in_group, seq_len_kv, 0)), "max"
+            ))
+            cover_hi = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(
+                select_i32(nonempty, end, select_i32(in_group, 0, seq_len_kv)), "min"
+            ))
             has_work = range_hi > range_lo
 
         if has_work:
@@ -316,8 +339,12 @@ class PruneSm100:
 
             is_tma = (warp_idx == 8) if cutlass.const_expr(self.row_split) else ((warp_idx == 8) | (warp_idx == 9))
             if is_tma:
-                for atom in (tma_atom_a, tma_atom_b, tma_atom_w, tma_atom_s, tma_atom_n):
+                for atom in (tma_atom_a, tma_atom_b, tma_atom_w):
                     cpasync.prefetch_descriptor(atom)
+                if cutlass.const_expr(not self.compact_bf16):
+                    cpasync.prefetch_descriptor(tma_atom_n)
+                if cutlass.const_expr(not self.bf16):
+                    cpasync.prefetch_descriptor(tma_atom_s)
 
             smem = utils.SmemAllocator()
             storage = smem.allocate(SharedStorage)
@@ -346,16 +373,27 @@ class PruneSm100:
             )
 
             if cutlass.const_expr(self.row_split):
-                kv_pipeline = pipeline.PipelineTmaAsync.create(
-                    barrier_storage=storage.kv_mbar.data_ptr(),
-                    num_stages=self.num_kv_stages,
-                    producer_group=prod_group,
-                    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 8),
-                    tx_count=self.num_kv_tma_bytes,
-                    cta_layout_vmnk=cluster_layout_vmnk,
-                    tidx=tidx,
-                    defer_sync=True,
-                )
+                if cutlass.const_expr(self.compact_bf16):
+                    kv_pipeline = pipeline.PipelineTmaUmma.create(
+                        barrier_storage=storage.kv_mbar.data_ptr(),
+                        num_stages=self.num_kv_stages,
+                        producer_group=prod_group,
+                        consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                        tx_count=self.num_kv_tma_bytes,
+                        cta_layout_vmnk=cluster_layout_vmnk,
+                        defer_sync=True,
+                    )
+                else:
+                    kv_pipeline = pipeline.PipelineTmaAsync.create(
+                        barrier_storage=storage.kv_mbar.data_ptr(),
+                        num_stages=self.num_kv_stages,
+                        producer_group=prod_group,
+                        consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 8),
+                        tx_count=self.num_kv_tma_bytes,
+                        cta_layout_vmnk=cluster_layout_vmnk,
+                        tidx=tidx,
+                        defer_sync=True,
+                    )
                 full_tmem = storage.tmem_mbar.data_ptr()
                 empty_tmem = full_tmem + self.num_tmem_stages
                 umma_pipes = None
@@ -364,7 +402,7 @@ class PruneSm100:
                     if tidx == 0:
                         for i in cutlass.range_constexpr(self.num_tmem_stages):
                             cute.arch.mbarrier_init(full_tmem + i, 1)
-                            cute.arch.mbarrier_init(empty_tmem + i, 4)
+                            cute.arch.mbarrier_init(empty_tmem + i, 8 if self.compact_bf16 else 4)
                         cute.arch.mbarrier_init_fence()
                 else:
                     math_ring = min(warpgroup_idx, Int32(1))
@@ -409,14 +447,16 @@ class PruneSm100:
                     ),
                     byte_alignment=128,
                 )
-                sVec = smem.allocate_tensor(
-                    element_type=Float32,
-                    layout=cute.make_layout(
-                        (self.tile_kv, self.num_kv_stages, 2),
-                        stride=(1, self.tile_kv, self.tile_kv * self.num_kv_stages),
-                    ),
-                    byte_alignment=128,
-                )
+                sVec = None
+                if cutlass.const_expr(not self.compact_bf16):
+                    sVec = smem.allocate_tensor(
+                        element_type=Float32,
+                        layout=cute.make_layout(
+                            (self.tile_kv, self.num_kv_stages, self.norm_index + 1),
+                            stride=(1, self.tile_kv, self.tile_kv * self.num_kv_stages),
+                        ),
+                        byte_alignment=128,
+                    )
                 sPair = smem.allocate_tensor(
                     element_type=Float32,
                     layout=cute.make_layout(
@@ -444,14 +484,17 @@ class PruneSm100:
                         tma_atom_a, 0, cute.make_layout(1), cute.group_modes(sKV, 0, 3),
                         cute.group_modes(thr_mma.partition_A(gA), 0, 3),
                     )
-                    gS = cute.local_tile(cute.domain_offset((kv_start,), mS), (self.tile_kv,), (None,))
-                    gN = cute.local_tile(cute.domain_offset((kv_start,), mN), (self.tile_kv,), (None,))
-                    tSsS, tSgS = cpasync.tma_partition(
-                        tma_atom_s, 0, cute.make_layout(1), cute.group_modes(sVec[(None, None, 0)], 0, 1), gS
-                    )
-                    tNsN, tNgN = cpasync.tma_partition(
-                        tma_atom_n, 0, cute.make_layout(1), cute.group_modes(sVec[(None, None, 1)], 0, 1), gN
-                    )
+                    if cutlass.const_expr(not self.bf16):
+                        gS = cute.local_tile(cute.domain_offset((kv_start,), mS), (self.tile_kv,), (None,))
+                        tSsS, tSgS = cpasync.tma_partition(
+                            tma_atom_s, 0, cute.make_layout(1), cute.group_modes(sVec[(None, None, 0)], 0, 1), gS
+                        )
+                    if cutlass.const_expr(not self.compact_bf16):
+                        gN = cute.local_tile(cute.domain_offset((kv_start,), mN), (self.tile_kv,), (None,))
+                        tNsN, tNgN = cpasync.tma_partition(
+                            tma_atom_n, 0, cute.make_layout(1),
+                            cute.group_modes(sVec[(None, None, self.norm_index)], 0, 1), gN,
+                        )
                     gB = cute.local_tile(
                         cute.domain_offset((tile * self.q_stages * self.N, 0, 0), mB_nkl),
                         cute.slice_(self.mma_tiler, (0, None, None)),
@@ -471,7 +514,8 @@ class PruneSm100:
                     q_pipeline.producer_acquire(q_prod)
                     q_bar = q_pipeline.producer_get_barrier(q_prod)
                     cute.copy(tma_atom_b, tBgB[(None, 0, 0, 0)], tBsB[(None, 0)], tma_bar_ptr=q_bar)
-                    cute.copy(tma_atom_b, tBgB[(None, 1, 0, 0)], tBsB[(None, 1)], tma_bar_ptr=q_bar)
+                    if cutlass.const_expr(self.q_stages == 2):
+                        cute.copy(tma_atom_b, tBgB[(None, 1, 0, 0)], tBsB[(None, 1)], tma_bar_ptr=q_bar)
                     cute.copy(tma_atom_w, tWgW[(None, 0, 0)], tWsW[(None, 0)], tma_bar_ptr=q_bar)
                     kv_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_kv_stages)
                     for t in cutlass.range(num_outer, unroll=1):
@@ -485,8 +529,10 @@ class PruneSm100:
                             )
                         else:
                             cute.copy(tma_atom_a, tAgA[(None, t, 0, 0)], tAsA[(None, stage)], tma_bar_ptr=bar)
-                        cute.copy(tma_atom_s, tSgS[(None, t)], tSsS[(None, stage)], tma_bar_ptr=bar)
-                        cute.copy(tma_atom_n, tNgN[(None, t)], tNsN[(None, stage)], tma_bar_ptr=bar)
+                        if cutlass.const_expr(not self.bf16):
+                            cute.copy(tma_atom_s, tSgS[(None, t)], tSsS[(None, stage)], tma_bar_ptr=bar)
+                        if cutlass.const_expr(not self.compact_bf16):
+                            cute.copy(tma_atom_n, tNgN[(None, t)], tNsN[(None, stage)], tma_bar_ptr=bar)
                         kv_prod.advance()
                 elif warp_idx == 9:
                     cute.arch.setmaxregister_decrease(self.specialized_wg_registers)
@@ -498,7 +544,8 @@ class PruneSm100:
                     q_pipeline.consumer_wait(q_cons)
                     if cutlass.const_expr(self.is_16):
                         tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
-                        step = Int32(0)
+                        ts = Int32(0)
+                        tph = Int32(0)
                         nstages = self.num_tmem_stages
                         for _t in cutlass.range(num_outer, unroll=1):
                             ready = kv_pipeline.consumer_try_wait(kv_cons)
@@ -506,9 +553,7 @@ class PruneSm100:
                             kv_stage = kv_cons.index
                             for half in cutlass.range_constexpr(2):
                                 a_slice = 2 * kv_stage + half
-                                for g in cutlass.range_constexpr(2):
-                                    ts = step % nstages
-                                    tph = (step // nstages) % 2
+                                for g in cutlass.range_constexpr(self.q_stages):
                                     cute.arch.mbarrier_wait(empty_tmem + ts, tph ^ 1)
                                     acc = tCtAcc_base[(None, None, None, ts)]
                                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -519,7 +564,12 @@ class PruneSm100:
                                         tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                                     with cute.arch.elect_one():
                                         tcgen05.commit(full_tmem + ts)
-                                    step = step + 1
+                                    next_stage = ts + 1
+                                    wrap = next_stage == nstages
+                                    ts = select_i32(wrap, 0, next_stage)
+                                    tph = tph ^ Int32(wrap)
+                            if cutlass.const_expr(self.compact_bf16):
+                                kv_pipeline.consumer_release(kv_cons)
                             kv_cons.advance()
                     else:
                         acc_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)[(None, None, None, 0)]
@@ -557,7 +607,7 @@ class PruneSm100:
                         num_outer, kv_start, num_kv, cover_lo, cover_hi, split_lo, split_hi, query_start, tile,
                         num_q, seq_len_kv, mask_blocks, copy_atom_t2r, kv_pipeline, q_pipeline, full_tmem, empty_tmem,
                         umma_pipeline_math, sVec, sW, sPair, sWin, tCtAcc_fake, tidx, tmem, warpgroup_idx,
-                        mRowStart, mRowEnd, mOrigin, mInvDelta, mThBucket, mAllowance, mMask,
+                        mRowStart, mRowEnd, mOrigin, mInvDelta, mThBucket, mAllowance, mMask, mNorm,
                     )
                 else:
                     cute.arch.setmaxregister_decrease(self.specialized_wg_registers)
@@ -635,8 +685,8 @@ class PruneSm100:
                 sVec = smem.allocate_tensor(
                     element_type=Float32,
                     layout=cute.make_layout(
-                        (BLOCK_KV, self.num_kv_stages, 2, 2),
-                        stride=(1, BLOCK_KV, BLOCK_KV * self.num_kv_stages, 2 * BLOCK_KV * self.num_kv_stages),
+                        (BLOCK_KV, self.num_kv_stages, 2),
+                        stride=(1, BLOCK_KV, BLOCK_KV * self.num_kv_stages),
                     ),
                     byte_alignment=128,
                 )
@@ -667,15 +717,12 @@ class PruneSm100:
                         )
                         for g in range(2)
                     ]
-                    gVec = [cute.local_tile(cute.domain_offset((kv_start,), m), (BLOCK_KV,), (None,)) for m in (mS, mN)]
+                    gNorm = cute.local_tile(cute.domain_offset((kv_start,), mN), (BLOCK_KV,), (None,))
                     tVec = [
-                        [
-                            cpasync.tma_partition(
-                                atom, 0, cute.make_layout(1), cute.group_modes(sVec[(None, None, which, g)], 0, 1),
-                                gVec[which],
-                            )
-                            for which, atom in enumerate((tma_atom_s, tma_atom_n))
-                        ]
+                        cpasync.tma_partition(
+                            tma_atom_n, 0, cute.make_layout(1),
+                            cute.group_modes(sVec[(None, None, g)], 0, 1), gNorm,
+                        )
                         for g in range(2)
                     ]
                     group = warp_idx - 8
@@ -710,9 +757,8 @@ class PruneSm100:
                                 stage = kv_prod.index
                                 blk = pair * NUM_MATH_WG + g
                                 cute.copy(tma_atom_a, tAgA[(None, blk, 0, 0)], tAsA[(None, stage)], tma_bar_ptr=bar)
-                                for which, atom in enumerate((tma_atom_s, tma_atom_n)):
-                                    tVs, tVg = tVec[g][which]
-                                    cute.copy(atom, tVg[(None, blk)], tVs[(None, stage)], tma_bar_ptr=bar)
+                                tVs, tVg = tVec[g]
+                                cute.copy(tma_atom_n, tVg[(None, blk)], tVs[(None, stage)], tma_bar_ptr=bar)
                                 kv_prod.advance()
                 elif warp_idx == 10:
                     cute.arch.setmaxregister_decrease(self.specialized_wg_registers)
@@ -793,17 +839,20 @@ class PruneSm100:
         interior, kv_idx, sWin, r0,
     ):
         """Whether either row of pair ``(r0, r0 + 1)`` keeps the key: ``bound > gate`` (NaN keeps) in window."""
-        agg = cute.arch.fma_packed_f32x2(
-            agg_lo, w_agg_lo, cute.arch.mul_packed_f32x2(agg_hi, w_agg_hi, rnd=_RND_RN), rnd=_RND_RN
-        )
+        if cutlass.const_expr(self.compact_bf16):
+            agg = cute.arch.add_packed_f32x2(agg_hi, agg_lo, rnd=_RND_RN)
+        else:
+            agg = cute.arch.fma_packed_f32x2(
+                agg_lo, w_agg_lo, cute.arch.mul_packed_f32x2(agg_hi, w_agg_hi, rnd=_RND_RN), rnd=_RND_RN
+            )
         reduced = cute.arch.add_packed_f32x2(
             cute.arch.add_packed_f32x2(acc0, acc1, rnd=_RND_RN),
             (-fmax(agg[0], Float32(0.0)), -fmax(agg[1], Float32(0.0))),
             rnd=_RND_RN,
         )
-        bound = cute.arch.fma_packed_f32x2(
-            allow, (norm, norm), cute.arch.mul_packed_f32x2((scale, scale), reduced, rnd=_RND_RN), rnd=_RND_RN
-        )
+        if cutlass.const_expr(not self.compact_bf16):
+            reduced = cute.arch.mul_packed_f32x2((scale, scale), reduced, rnd=_RND_RN)
+        bound = cute.arch.fma_packed_f32x2(allow, (norm, norm), reduced, rnd=_RND_RN)
         g0, g1 = gates
         keep0 = (bound[0] > g0) | (bound[0] != bound[0]) | (g0 != g0)
         keep1 = (bound[1] > g1) | (bound[1] != bound[1]) | (g1 != g1)
@@ -841,10 +890,10 @@ class PruneSm100:
                 buf_a, buf_b = tTR_rAcc, tTR_rAcc2
 
             if cutlass.const_expr(self.is_16):
-                w_lin_hi = (pm[(p, 4)], pm[(p, 5)])
-                w_lin_lo = (pm[(p, 6)], pm[(p, 7)])
                 w_agg_hi = (pm[(p, 0)], pm[(p, 1)])
                 w_agg_lo = (pm[(p, 2)], pm[(p, 3)])
+                w_lin_hi = (pm[(p, 4)], pm[(p, 5)])
+                w_lin_lo = (pm[(p, 6)], pm[(p, 7)])
                 allow = (pm[(p, 8)], pm[(p, 9)])
                 gates = (pm[(p, 10)], pm[(p, 11)])
             else:
@@ -895,12 +944,80 @@ class PruneSm100:
             store_global_b32(mMask.iterator.toint() + cutlass.Int64(tile_base + gblock * 4) * 4, word)
 
     @cute.jit
+    def _eval_compact_bf16_block(
+        self, j, num_kv, kv_start, cover_lo, cover_hi, norm, row0, m_coord, lane, tile_base,
+        wide_src, wide_copy, wide_buf,
+        w_reg, pm, sWin, mMask, empty_tmem, ts,
+    ):
+        blk_lo = kv_start + j * BLOCK_KV
+        kv_idx = blk_lo + m_coord
+        interior = (blk_lo >= cover_lo) & (blk_lo + BLOCK_KV <= cover_hi)
+        zero = Float32(0.0)
+        acc_even = cute.make_rmem_tensor(cute.make_layout(8), Float32)
+        acc_odd = cute.make_rmem_tensor(cute.make_layout(8), Float32)
+        acc_even.fill(zero)
+        acc_odd.fill(zero)
+        surv = cutlass.Boolean(False)
+
+        # 4 uniform 32-col wide loads = 128 cols/WG (14 retained heads + agg_hi + agg_lo across 8 rows).
+        for part in cutlass.range_constexpr(3):
+            dots = wide_buf.load()
+            cute.copy(wide_copy, wide_src[(None, None, None, 0, part + 1)], wide_buf)
+            if cutlass.const_expr(part == 2):
+                cute.arch.fence_view_async_tmem_load()
+                cute.arch.sync_warp()
+                if lane == 0:
+                    cute.arch.mbarrier_arrive(empty_tmem + ts)
+            for chunk in cutlass.range_constexpr(2):
+                for p in cutlass.range_constexpr(self.pairs_per_wg):
+                    row = 2 * p
+                    dot = 16 * chunk + row
+                    base = 8 * part + 4 * chunk
+                    even = cute.arch.fma_packed_f32x2(
+                        (fmax(dots[dot], zero), fmax(dots[dot + 1], zero)),
+                        (w_reg[(p, base)], w_reg[(p, base + 1)]),
+                        (acc_even[row], acc_even[row + 1]), rnd=_RND_RN,
+                    )
+                    odd = cute.arch.fma_packed_f32x2(
+                        (fmax(dots[dot + 8], zero), fmax(dots[dot + 9], zero)),
+                        (w_reg[(p, base + 2)], w_reg[(p, base + 3)]),
+                        (acc_odd[row], acc_odd[row + 1]), rnd=_RND_RN,
+                    )
+                    acc_even[row], acc_even[row + 1] = even
+                    acc_odd[row], acc_odd[row + 1] = odd
+        last = wide_buf.load()
+        for p in cutlass.range_constexpr(self.pairs_per_wg):
+            row = 2 * p
+            even = cute.arch.fma_packed_f32x2(
+                (fmax(last[row], zero), fmax(last[row + 1], zero)),
+                (w_reg[(p, 24)], w_reg[(p, 25)]),
+                (acc_even[row], acc_even[row + 1]), rnd=_RND_RN,
+            )
+            odd = cute.arch.fma_packed_f32x2(
+                (fmax(last[row + 8], zero), fmax(last[row + 9], zero)),
+                (w_reg[(p, 26)], w_reg[(p, 27)]),
+                (acc_odd[row], acc_odd[row + 1]), rnd=_RND_RN,
+            )
+            surv = surv | self._pair_surv(
+                even, odd,
+                (last[16 + row], last[16 + row + 1]),
+                (last[24 + row], last[24 + row + 1]),
+                None, None,
+                (pm[(p, 0)], pm[(p, 1)]), (pm[(p, 2)], pm[(p, 3)]),
+                None, norm, interior, kv_idx, sWin, row0 + row,
+            )
+        word = Int32(cute.arch.vote_ballot_sync(surv))
+        if (lane == 0) & (j < num_kv):
+            gblock = kv_start // BLOCK_KV + j
+            store_global_b32(mMask.iterator.toint() + cutlass.Int64(tile_base + gblock * 4) * 4, word)
+
+    @cute.jit
     def _run_math_row_split(
         self,
         num_outer, kv_start, num_kv, cover_lo, cover_hi, split_lo, split_hi, query_start, tile,
         num_q, seq_len_kv, mask_blocks, copy_atom_t2r, kv_pipeline, q_pipeline, full_tmem, empty_tmem,
         umma_pipeline_math, sVec, sW, sPair, sWin, tCtAcc_fake, tidx, tmem, warpgroup_idx,
-        mRowStart, mRowEnd, mOrigin, mInvDelta, mThBucket, mAllowance, mMask,
+        mRowStart, mRowEnd, mOrigin, mInvDelta, mThBucket, mAllowance, mMask, mNorm,
     ):
         cute.arch.setmaxregister_increase(self.math_wg_registers)
         lane = cute.arch.lane_idx()
@@ -911,6 +1028,8 @@ class PruneSm100:
         epi_tidx = tidx % 128
 
         tmem_base = tmem_ptr if cutlass.const_expr(self.is_16) else tmem_ptr + warpgroup_idx * self.num_tmem_alloc_cols
+        if cutlass.const_expr(self.compact_bf16):
+            tmem_base = tmem_base + warpgroup_idx * (self.N // NUM_MATH_WG)
         tCtAcc_base = cute.make_tensor(tmem_base, tCtAcc_fake.layout)
         epi_sub_mn = (BLOCK_KV, 16)
         tAcc_epi = cute.flat_divide(tCtAcc_base[((None, None), 0, 0, None)], epi_sub_mn)
@@ -922,6 +1041,18 @@ class PruneSm100:
         tTR_rAcc2 = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
         m_coord = tTR_cC[0][0]
 
+        if cutlass.const_expr(self.compact_bf16):
+            wide_mn = (BLOCK_KV, 32)
+            wide_atom = sm100_utils.get_tmem_load_op(
+                self.cta_tile_shape_mnk, utils.LayoutEnum.ROW_MAJOR, self.acc_dtype, self.acc_dtype, wide_mn, False,
+            )
+            wide_acc = cute.flat_divide(tCtAcc_base[((None, None), 0, 0, None)], wide_mn)
+            wide_copy = tcgen05.make_tmem_copy(wide_atom, wide_acc[(None, None, 0, 0, 0)])
+            wide_thr = wide_copy.get_slice(epi_tidx)
+            wide_src_base = wide_thr.partition_S(wide_acc)
+            wide_coords = wide_thr.partition_D(cute.make_identity_tensor(wide_mn))
+            wide_buf = cute.make_rmem_tensor_like(wide_coords, self.acc_dtype)
+
         q_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
         q_pipeline.consumer_wait(q_cons)
         R = self.retained
@@ -932,10 +1063,11 @@ class PruneSm100:
                 g_r, lr = r // self.rows_per_wg, r % self.rows_per_wg
                 p_r, pr = lr // 2, lr % 2
                 row = min(query_start + r, num_q - 1)
-                for m_i in cutlass.range_constexpr(4):
+                a = self.pair_floats - 4
+                for m_i in cutlass.range_constexpr(a // 2):
                     sPair[(g_r, p_r, 2 * m_i + pr)] = sW[(r, R + m_i, 0)]
-                sPair[(g_r, p_r, 8 + pr)] = mAllowance[row]
-                sPair[(g_r, p_r, 10 + pr)] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
+                sPair[(g_r, p_r, a + pr)] = mAllowance[row]
+                sPair[(g_r, p_r, a + 2 + pr)] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
         else:
             q_cols = self.q_cols
             total_w = self.block_q * q_cols
@@ -965,12 +1097,15 @@ class PruneSm100:
         )
         pm = None
         if cutlass.const_expr(self.is_16):
-            pm = cute.make_rmem_tensor(cute.make_layout((self.pairs_per_wg, 12), stride=(12, 1)), Float32)
+            pm = cute.make_rmem_tensor(
+                cute.make_layout((self.pairs_per_wg, self.pair_floats), stride=(self.pair_floats, 1)), Float32
+            )
+            weight_factor = Float32(0.5 if self.use_lin else 1.0)
             for p in cutlass.range_constexpr(self.pairs_per_wg):
                 for c in cutlass.range_constexpr(R):
-                    w_reg[(p, 2 * c)] = sW[(row0 + 2 * p, c, 0)] * Float32(0.5)
-                    w_reg[(p, 2 * c + 1)] = sW[(row0 + 2 * p + 1, c, 0)] * Float32(0.5)
-                for m_i in cutlass.range_constexpr(12):
+                    w_reg[(p, 2 * c)] = sW[(row0 + 2 * p, c, 0)] * weight_factor
+                    w_reg[(p, 2 * c + 1)] = sW[(row0 + 2 * p + 1, c, 0)] * weight_factor
+                for m_i in cutlass.range_constexpr(self.pair_floats):
                     pm[(p, m_i)] = sPair[(warpgroup_idx, p, m_i)]
         else:
             for p in cutlass.range_constexpr(self.pairs_per_wg):
@@ -982,31 +1117,47 @@ class PruneSm100:
 
         if cutlass.const_expr(self.is_16):
             nstages = self.num_tmem_stages
-            step = warpgroup_idx
+            ts = Int32(0) if cutlass.const_expr(self.compact_bf16) else warpgroup_idx
+            tph = Int32(0)
             for t in cutlass.range(num_outer, unroll=1):
                 kv_stage = kv_cons.index
                 for half in cutlass.range_constexpr(2):
                     j = 2 * t + half
-                    ts = step % nstages
-                    tph = (step // nstages) % 2
-                    cute.arch.mbarrier_wait(full_tmem + ts, tph)
-                    cute.arch.sync_warp()
-                    tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, ts)]
-                    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, self.lin_chunk)], tTR_rAcc)
-                    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 0)], tTR_rAcc2)
-                    scale = sVec[(half * BLOCK_KV + m_coord, kv_stage, 0)]
-                    norm = sVec[(half * BLOCK_KV + m_coord, kv_stage, 1)]
-                    if cutlass.const_expr(half == 1):
+                    if cutlass.const_expr(self.compact_bf16):
+                        key = kv_start + j * BLOCK_KV + m_coord
+                        norm = Float32(0.0)
+                        if key < seq_len_kv:
+                            norm = mNorm[key]
+                        cute.arch.mbarrier_wait(full_tmem + ts, tph)
                         cute.arch.sync_warp()
-                        kv_pipeline.consumer_release(kv_cons)
-                        kv_cons.advance()
-                    lin_vec = tTR_rAcc.load()
-                    self._eval_row_split_block(
-                        j, num_kv, kv_start, cover_lo, cover_hi, scale, norm, lin_vec, row0, m_coord, lane, tile_base,
-                        tTR_tAcc, tiled_copy_t2r, tTR_rAcc, tTR_rAcc2, w_reg, pm, sPair, sWin, mMask, warpgroup_idx,
-                        empty_tmem, ts, None, None,
-                    )
-                    step = step + 2
+                        wide_src = wide_src_base[(None, None, None, None, None, ts)]
+                        cute.copy(wide_copy, wide_src[(None, None, None, 0, 0)], wide_buf)
+                        self._eval_compact_bf16_block(
+                            j, num_kv, kv_start, cover_lo, cover_hi, norm, row0, m_coord, lane, tile_base,
+                            wide_src, wide_copy, wide_buf, w_reg, pm, sWin, mMask, empty_tmem, ts,
+                        )
+                    else:
+                        cute.arch.mbarrier_wait(full_tmem + ts, tph)
+                        cute.arch.sync_warp()
+                        tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, ts)]
+                        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, self.lin_chunk)], tTR_rAcc)
+                        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 0)], tTR_rAcc2)
+                        scale = sVec[(half * BLOCK_KV + m_coord, kv_stage, 0)]
+                        norm = sVec[(half * BLOCK_KV + m_coord, kv_stage, 1)]
+                        if cutlass.const_expr(half == 1):
+                            cute.arch.sync_warp()
+                            kv_pipeline.consumer_release(kv_cons)
+                            kv_cons.advance()
+                        lin_vec = tTR_rAcc.load()
+                        self._eval_row_split_block(
+                            j, num_kv, kv_start, cover_lo, cover_hi, scale, norm, lin_vec, row0, m_coord, lane,
+                            tile_base, tTR_tAcc, tiled_copy_t2r, tTR_rAcc, tTR_rAcc2, w_reg, pm, sPair, sWin, mMask,
+                            warpgroup_idx, empty_tmem, ts, None, None,
+                        )
+                    next_stage = ts + self.q_stages
+                    wrap = next_stage >= nstages
+                    ts = select_i32(wrap, next_stage - nstages, next_stage)
+                    tph = tph ^ Int32(wrap)
         else:
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, 0)]
             umma_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
@@ -1090,8 +1241,7 @@ class PruneSm100:
             umma_pipeline_math.consumer_wait(umma_cons)
             cute.arch.sync_warp()
             cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 0)], tTR_rAcc)
-            scale = sVec[(m_coord, kv_cons.index, 0, warpgroup_idx)]
-            norm = sVec[(m_coord, kv_cons.index, 1, warpgroup_idx)]
+            norm = sVec[(m_coord, kv_cons.index, warpgroup_idx)]
             cute.arch.sync_warp()
             kv_pipeline_math.consumer_release(kv_cons)
             kv_cons.advance()
@@ -1138,7 +1288,7 @@ class PruneSm100:
                 bound = cute.arch.fma_packed_f32x2(
                     (sPair[(e, a)], sPair[(e, a + 1)]),
                     (norm, norm),
-                    cute.arch.mul_packed_f32x2((scale, scale), reduced, rnd=_RND_RN),
+                    reduced,
                     rnd=_RND_RN,
                 )
                 g0, g1 = sPair[(e, a + 2)], sPair[(e, a + 3)]

@@ -17,7 +17,7 @@
 # Original copyright: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Modified by the FlashTopK authors (2026): specialized to the FlashTopK scan with row-split
-# warpgroups, shared 256-key KV tiles, a 4-stage (2 per WG) TMEM pipeline, 16-column overlapped
+# warpgroups, shared 256-key KV tiles, a shared 2-stage TMEM pipeline, 16-column overlapped
 # TMEM readout, all-register head weights, early empty-CTA exit, and 4 dedicated store warps
 # with adaptive dense/sparse ballot emission.
 
@@ -32,10 +32,10 @@ buffer as (-score, kv index). Warp roles (512 threads):
     bit-exact order (heads 4j .. 4j + 3 in two packed FMA chains, their sum, then the kv
     scale), keeping all 4 x 32 = 128 head weights in registers, and writes scores to its
     double-buffered 8 KB shared score plane;
-  * warp 8, TMA: Q (two 128-row halves) and weights once, then shared 256-key KV tiles and
+  * warp 8, TMA: Q and weights once, then shared 256-key KV tiles and
     scales;
-  * warp 9, UMMA: four M=128 x N=128 x K=128 MMAs per 256-key tile into 4 TMEM stages
-    (2 double-buffered stages per math warpgroup, 512 TMEM columns total);
+  * warp 9, UMMA: two M=128 x N=256 x K=128 MMAs per 256-key tile into 2 TMEM stages
+    (512 TMEM columns total, shared by the two math warpgroups);
   * warps 10-11: unused (release registers immediately);
   * warps 12-15, store: warp 12 + s owns row s (from WG 0) and row s + 4 (from WG 1); per
     256-key tile each lane reads 8 scores via two 128-bit shared loads, releases the shared
@@ -67,6 +67,7 @@ from .common import (
     atomic_add_global_i32,
     fp32_to_i32_bits,
     loose_raw_gate,
+    mul_rn,
     select_i32,
     store_global_b32,
     store_global_v4_b32,
@@ -171,9 +172,10 @@ class ScanSm100:
         self.rows_per_wg = ROWS_PER_WG
         self.num_heads = NUM_HEADS
         self.head_dim = HEAD_DIM
-        self.N = ROWS_PER_WG * NUM_HEADS  # 128 per math warpgroup
-        self.num_kv_stages = 2 if bf16 else NUM_KV_STAGES
-        self.num_umma_stages = NUM_TMEM_STAGES_PER_WG  # 2 per WG -> 4 total (512 TMEM cols)
+        self.N = NEXT_N * NUM_HEADS
+        self.kv_blocks_per_stage = 1 if bf16 else 2
+        self.num_kv_stages = NUM_KV_STAGES
+        self.num_umma_stages = NUM_TMEM_STAGES_PER_WG
         self.num_q_stages = 1
         self.num_math_warps = 8
         self.num_math_threads = 256
@@ -207,16 +209,14 @@ class ScanSm100:
         self.cluster_layout_vmnk = cute.tiled_divide(
             cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
         )
-        # 2 halves of 128 keys per shared 256-key KV stage.
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tiler, a_dtype, 2 * self.num_kv_stages
+            tiled_mma, self.mma_tiler, a_dtype, self.kv_blocks_per_stage * self.num_kv_stages
         )
-        # 2 halves of 128 Q rows (WG 0: rows 0..3, WG 1: rows 4..7).
-        self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, b_dtype, 2)
+        self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, b_dtype, 1)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(acc_shape)
         self.num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(tCtAcc_fake)
-        self.num_tmem_alloc_cols_total = self.num_tmem_alloc_cols * 2 * self.num_umma_stages
+        self.num_tmem_alloc_cols_total = self.num_tmem_alloc_cols * self.num_umma_stages
         return tiled_mma
 
     @cute.jit
@@ -274,14 +274,17 @@ class ScanSm100:
             tma_load_op, kv_scales, cute.make_layout((self.split_kv,)), (self.split_kv,)
         )
         b_copy_size = cute.size_in_bytes(b.element_type, b_smem_single)
-        self.num_q_tma_bytes = 2 * b_copy_size * atom_thr_size + self.next_n * self.num_heads * 4
-        self.num_kv_scale_tma_bytes = self.split_kv * self.head_dim * (a.element_type.width // 8) + self.split_kv * 4
+        self.num_q_tma_bytes = b_copy_size * atom_thr_size + self.next_n * self.num_heads * 4
+        kv_stage_rows = self.kv_blocks_per_stage * self.block_kv
+        self.num_kv_tma_bytes = kv_stage_rows * self.head_dim * (a.element_type.width // 8)
+        if cutlass.const_expr(not self.bf16):
+            self.num_kv_tma_bytes += kv_stage_rows * 4
 
         @cute.struct
         class SharedStorage:
             kv_mbar: cute.struct.MemRange[cutlass.Int64, self.num_kv_stages * 2]
             q_mbar: cute.struct.MemRange[cutlass.Int64, 2]
-            umma_mbar: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 4]
+            umma_mbar: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
             store_mbar: cute.struct.MemRange[cutlass.Int64, 8]
             tmem_holding_buf: Int32
 
@@ -369,31 +372,11 @@ class ScanSm100:
 
         # Longest windows first; partial-wave tail tiles (bidx >= full_tiles) split across KV in chunk-major order
         # so concurrent CTAs in the tail wave share L2 while full waves stay single-split (register cursor).
-        range_lo = seq_len_kv
-        range_hi = Int32(0)
-        cover_lo = Int32(0)
-        cover_hi = seq_len_kv
-        has_work = cutlass.Boolean(False)
         num_tiles = (num_q + next_n - 1) // next_n
+        split = Int32(0)
+        tile_splits = Int32(1)
         if cutlass.const_expr(self.single_split):
             tile = num_tiles - 1 - bidx
-            tile_splits = Int32(1)
-            split_lo = Int32(0)
-            split_hi = seq_len_kv
-            query_start = tile * next_n
-            for r in cutlass.range_constexpr(next_n):
-                row = query_start + r
-                s = seq_len_kv
-                e = Int32(0)
-                if row < num_q:
-                    s = max(min(mRowStart[row], seq_len_kv), split_lo)
-                    e = min(min(mRowEnd[row], seq_len_kv), split_hi)
-                nonempty = e > s
-                range_lo = min(range_lo, select_i32(nonempty, s, seq_len_kv))
-                range_hi = max(range_hi, select_i32(nonempty, e, 0))
-                cover_lo = max(cover_lo, select_i32(nonempty, s, seq_len_kv))
-                cover_hi = min(cover_hi, select_i32(nonempty, e, 0))
-            has_work = range_hi > range_lo
         else:
             tail_tiles = max(num_tiles - full_tiles, Int32(1))
             is_tail = bidx >= full_tiles
@@ -401,45 +384,39 @@ class ScanSm100:
             tile = select_i32(is_tail, tail_tiles - 1 - (rem % tail_tiles), num_tiles - 1 - bidx)
             split = select_i32(is_tail, rem // tail_tiles, bidy)
             tile_splits = select_i32(is_tail, tail_chunks, num_splits)
-            query_start = tile * next_n
+        query_start = tile * next_n
+        lane = cute.arch.lane_idx()
+        row = query_start + lane
+        in_tile = lane < next_n
+        s, e = seq_len_kv, Int32(0)
+        if in_tile & (row < num_q):
+            s = min(max(mRowStart[row], Int32(0)), seq_len_kv)
+            e = min(max(mRowEnd[row], Int32(0)), seq_len_kv)
 
-            union_lo = seq_len_kv
-            union_hi = Int32(0)
-            for r in cutlass.range_constexpr(next_n):
-                row = query_start + r
-                s = seq_len_kv
-                e = Int32(0)
-                if row < num_q:
-                    s = min(max(mRowStart[row], Int32(0)), seq_len_kv)
-                    e = min(max(mRowEnd[row], Int32(0)), seq_len_kv)
-                nonempty = e > s
-                union_lo = min(union_lo, select_i32(nonempty, s, seq_len_kv))
-                union_hi = max(union_hi, select_i32(nonempty, e, 0))
-
-            split_lo = Int32(0)
-            split_hi = seq_len_kv
-            if union_hi > union_lo:
-                if tile_splits > 1:
-                    # Align KV splits to 256-key (SPLIT_KV) tile boundaries when possible so no split wastes a half-tile.
+        split_lo, split_hi = Int32(0), seq_len_kv
+        if cutlass.const_expr(not self.single_split):
+            if tile_splits > 1:
+                union_lo = cute.arch.make_warp_uniform(
+                    cute.arch.warp_redux_sync(select_i32(e > s, s, seq_len_kv), "min")
+                )
+                union_hi = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(select_i32(e > s, e, 0), "max"))
+                if union_hi > union_lo:
                     u_lo_t = union_lo // split_kv
                     u_hi_t = (union_hi + split_kv - 1) // split_kv
                     tiles_per_split = (u_hi_t - u_lo_t + tile_splits - 1) // tile_splits
                     split_lo = (u_lo_t + split * tiles_per_split) * split_kv
                     split_hi = min((u_lo_t + (split + 1) * tiles_per_split) * split_kv, seq_len_kv)
-
-                for r in cutlass.range_constexpr(next_n):
-                    row = query_start + r
-                    s = seq_len_kv
-                    e = Int32(0)
-                    if row < num_q:
-                        s = max(min(mRowStart[row], seq_len_kv), split_lo)
-                        e = min(min(mRowEnd[row], seq_len_kv), split_hi)
-                    nonempty = e > s
-                    range_lo = min(range_lo, select_i32(nonempty, s, seq_len_kv))
-                    range_hi = max(range_hi, select_i32(nonempty, e, 0))
-                    cover_lo = max(cover_lo, select_i32(nonempty, s, seq_len_kv))
-                    cover_hi = min(cover_hi, select_i32(nonempty, e, 0))
-                has_work = range_hi > range_lo
+        s = max(s, split_lo)
+        e = min(e, split_hi)
+        nonempty = e > s
+        start = select_i32(nonempty, s, seq_len_kv)
+        end = select_i32(nonempty, e, 0)
+        range_lo = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(start, "min"))
+        range_hi = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(end, "max"))
+        # Empty tile rows disable interior coverage. Lanes outside the tile are neutral.
+        cover_lo = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(select_i32(in_tile, start, 0), "max"))
+        cover_hi = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(select_i32(in_tile, end, seq_len_kv), "min"))
+        has_work = range_hi > range_lo
 
         if not has_work:
             # Empty CTA (e.g. adaptive pruning chose prune): exit before mbarrier/TMEM setup.
@@ -460,7 +437,8 @@ class ScanSm100:
                 cpasync.prefetch_descriptor(tma_atom_a)
                 cpasync.prefetch_descriptor(tma_atom_b)
                 cpasync.prefetch_descriptor(tma_atom_w)
-                cpasync.prefetch_descriptor(tma_atom_s)
+                if cutlass.const_expr(not self.bf16):
+                    cpasync.prefetch_descriptor(tma_atom_s)
 
             smem = utils.SmemAllocator()
             storage = smem.allocate(SharedStorage)
@@ -476,37 +454,23 @@ class ScanSm100:
                 tidx=tidx,
                 defer_sync=True,
             )
-            # Both math warpgroups (8 warps) release each shared 256-key KV stage after reading half 1's scale.
-            kv_pipeline = pipeline.PipelineTmaAsync.create(
-                barrier_storage=storage.kv_mbar.data_ptr(),
-                num_stages=self.num_kv_stages,
-                producer_group=prod_group,
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 8),
-                tx_count=self.num_kv_scale_tma_bytes,
-                cta_layout_vmnk=cluster_layout_vmnk,
-                tidx=tidx,
-                defer_sync=True,
-            )
-            umma_cons_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.num_math_threads // 2)
+            if cutlass.const_expr(self.bf16):
+                kv_pipeline = pipeline.PipelineTmaUmma.create(
+                    barrier_storage=storage.kv_mbar.data_ptr(), num_stages=self.num_kv_stages,
+                    producer_group=prod_group, consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                    tx_count=self.num_kv_tma_bytes, cta_layout_vmnk=cluster_layout_vmnk, defer_sync=True,
+                )
+            else:
+                # The math warps release each FP8 stage after reading its second scale tile.
+                kv_pipeline = pipeline.PipelineTmaAsync.create(
+                    barrier_storage=storage.kv_mbar.data_ptr(), num_stages=self.num_kv_stages,
+                    producer_group=prod_group, consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 8),
+                    tx_count=self.num_kv_tma_bytes, cta_layout_vmnk=cluster_layout_vmnk, tidx=tidx, defer_sync=True,
+                )
+            umma_cons_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.num_math_threads)
             math_ring = min(warpgroup_idx, Int32(1))
-            umma_pipeline_0 = pipeline.PipelineUmmaAsync.create(
+            umma_pipeline = pipeline.PipelineUmmaAsync.create(
                 barrier_storage=storage.umma_mbar.data_ptr(),
-                num_stages=self.num_umma_stages,
-                producer_group=prod_group,
-                consumer_group=umma_cons_group,
-                cta_layout_vmnk=cluster_layout_vmnk,
-                defer_sync=True,
-            )
-            umma_pipeline_1 = pipeline.PipelineUmmaAsync.create(
-                barrier_storage=storage.umma_mbar.data_ptr() + self.num_umma_stages * 2,
-                num_stages=self.num_umma_stages,
-                producer_group=prod_group,
-                consumer_group=umma_cons_group,
-                cta_layout_vmnk=cluster_layout_vmnk,
-                defer_sync=True,
-            )
-            umma_pipeline_math = pipeline.PipelineUmmaAsync.create(
-                barrier_storage=storage.umma_mbar.data_ptr() + math_ring * self.num_umma_stages * 2,
                 num_stages=self.num_umma_stages,
                 producer_group=prod_group,
                 consumer_group=umma_cons_group,
@@ -563,11 +527,13 @@ class ScanSm100:
                 layout=cute.make_layout((next_n, num_heads, 1), stride=(num_heads, 1, next_n * num_heads)),
                 byte_alignment=128,
             )
-            sScales = smem.allocate_tensor(
-                element_type=Float32,
-                layout=cute.make_layout((split_kv, self.num_kv_stages), stride=(1, split_kv)),
-                byte_alignment=128,
-            )
+            sScales = None
+            if cutlass.const_expr(not self.bf16):
+                sScales = smem.allocate_tensor(
+                    element_type=Float32,
+                    layout=cute.make_layout((split_kv, self.num_kv_stages), stride=(1, split_kv)),
+                    byte_alignment=128,
+                )
             # Double-buffered 16 KB score planes: WG g writes (r, half*128 + m_coord, stage, g),
             # store warp s reads 4 contiguous floats per half via 128-bit ld.shared.v4 (0 bank conflicts).
             sStoreScores = smem.allocate_tensor(
@@ -588,11 +554,12 @@ class ScanSm100:
             tAsA, tAgA = cpasync.tma_partition(
                 tma_atom_a, 0, cute.make_layout(1), cute.group_modes(sKV, 0, 3), cute.group_modes(shifted_tCgA, 0, 3)
             )
-            shifted_s = cute.domain_offset((kv_start,), mS_tma)
-            shifted_gS = cute.local_tile(shifted_s, (split_kv,), (None,))
-            tSsS, tSgS = cpasync.tma_partition(
-                tma_atom_s, 0, cute.make_layout(1), cute.group_modes(sScales, 0, 1), shifted_gS
-            )
+            if cutlass.const_expr(not self.bf16):
+                shifted_s = cute.domain_offset((kv_start,), mS_tma)
+                shifted_gS = cute.local_tile(shifted_s, (split_kv,), (None,))
+                tSsS, tSgS = cpasync.tma_partition(
+                    tma_atom_s, 0, cute.make_layout(1), cute.group_modes(sScales, 0, 1), shifted_gS
+                )
             shifted_b = cute.domain_offset((query_start * num_heads, 0, 0), mB_nkl)
             shifted_gB = cute.local_tile(shifted_b, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None))
             shifted_tCgB = thr_mma.partition_B(shifted_gB)
@@ -609,7 +576,7 @@ class ScanSm100:
             tCrB = tiled_mma.make_fragment_B(sQ)
             acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
             tCtAcc_fake_staged = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_umma_stages))
-            tmem_group_1_offset = self.num_tmem_alloc_cols * self.num_umma_stages
+            tmem_group_1_offset = ROWS_PER_WG * NUM_HEADS
 
             # 16-column TMEM readout chunks (two chunks per 32-head query row) keep register usage
             # well under 192 even with all 4 x 32 = 128 head weights resident in registers.
@@ -632,67 +599,55 @@ class ScanSm100:
                 q_pipeline.producer_acquire(q_prod_state)
                 q_bar = q_pipeline.producer_get_barrier(q_prod_state)
                 cute.copy(tma_atom_b, tBgB[(None, 0, 0, 0)], tBsB[(None, 0)], tma_bar_ptr=q_bar)
-                cute.copy(tma_atom_b, tBgB[(None, 1, 0, 0)], tBsB[(None, 1)], tma_bar_ptr=q_bar)
                 cute.copy(tma_atom_w, tWgW[(None, 0, 0)], tWsW[(None, 0)], tma_bar_ptr=q_bar)
                 q_prod_state.advance()
-                for t in cutlass.range(num_tiles_256, unroll=1):
+                num_stages = num_tiles_256 * (2 // self.kv_blocks_per_stage)
+                for t in cutlass.range(num_stages, unroll=1):
                     kv_pipeline.producer_acquire(kv_prod_state)
                     bar = kv_pipeline.producer_get_barrier(kv_prod_state)
                     stage = kv_prod_state.index
-                    cute.copy(tma_atom_a, tAgA[(None, 2 * t, 0, 0)], tAsA[(None, 2 * stage)], tma_bar_ptr=bar)
-                    cute.copy(tma_atom_a, tAgA[(None, 2 * t + 1, 0, 0)], tAsA[(None, 2 * stage + 1)], tma_bar_ptr=bar)
-                    cute.copy(tma_atom_s, tSgS[(None, t)], tSsS[(None, stage)], tma_bar_ptr=bar)
+                    for h in cutlass.range_constexpr(self.kv_blocks_per_stage):
+                        block = self.kv_blocks_per_stage * t + h
+                        dst = self.kv_blocks_per_stage * stage + h
+                        cute.copy(tma_atom_a, tAgA[(None, block, 0, 0)], tAsA[(None, dst)], tma_bar_ptr=bar)
+                    if cutlass.const_expr(not self.bf16):
+                        cute.copy(tma_atom_s, tSgS[(None, t)], tSsS[(None, stage)], tma_bar_ptr=bar)
                     kv_prod_state.advance()
             elif is_umma_warp:
                 cute.arch.setmaxregister_decrease(self.specialized_wg_registers)
                 q_cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_q_stages)
                 kv_cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_kv_stages)
-                umma_prod_0 = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_umma_stages)
-                umma_prod_1 = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_umma_stages)
+                umma_prod_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_umma_stages)
                 named_barrier_sync_unaligned(288)
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-                tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
-                tCtAcc_base_1 = cute.make_tensor(tmem_ptr + tmem_group_1_offset, tCtAcc_fake_staged.layout)
+                tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
                 num_k_blocks = cute.size(tCrA.shape[2])
                 q_pipeline.consumer_wait(q_cons_state)
-                for _t in cutlass.range(num_tiles_256, unroll=1):
+                num_stages = num_tiles_256 * (2 // self.kv_blocks_per_stage)
+                for _t in cutlass.range(num_stages, unroll=1):
                     kv_ready = kv_pipeline.consumer_try_wait(kv_cons_state)
                     kv_pipeline.consumer_wait(kv_cons_state, kv_ready)
                     kv_stage = kv_cons_state.index
-                    for half in cutlass.range_constexpr(2):
-                        a_slice = 2 * kv_stage + half
+                    for half in cutlass.range_constexpr(self.kv_blocks_per_stage):
+                        a_slice = self.kv_blocks_per_stage * kv_stage + half
 
-                        umma_empty_0 = umma_pipeline_0.producer_try_acquire(umma_prod_0)
-                        umma_pipeline_0.producer_acquire(umma_prod_0, umma_empty_0)
+                        umma_empty = umma_pipeline.producer_try_acquire(umma_prod_state)
+                        umma_pipeline.producer_acquire(umma_prod_state, umma_empty)
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                        tCtAcc_0 = tCtAcc_base_0[(None, None, None, umma_prod_0.index)]
+                        tCtAcc = tCtAcc_base[(None, None, None, umma_prod_state.index)]
                         for k_block in cutlass.range_constexpr(num_k_blocks):
                             cute.gemm(
                                 tiled_mma,
-                                tCtAcc_0,
+                                tCtAcc,
                                 tCrA[None, None, k_block, a_slice],
                                 tCrB[None, None, k_block, 0],
-                                tCtAcc_0,
+                                tCtAcc,
                             )
                             tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                        umma_pipeline_0.producer_commit(umma_prod_0)
-                        umma_prod_0.advance()
-
-                        umma_empty_1 = umma_pipeline_1.producer_try_acquire(umma_prod_1)
-                        umma_pipeline_1.producer_acquire(umma_prod_1, umma_empty_1)
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                        tCtAcc_1 = tCtAcc_base_1[(None, None, None, umma_prod_1.index)]
-                        for k_block in cutlass.range_constexpr(num_k_blocks):
-                            cute.gemm(
-                                tiled_mma,
-                                tCtAcc_1,
-                                tCrA[None, None, k_block, a_slice],
-                                tCrB[None, None, k_block, 1],
-                                tCtAcc_1,
-                            )
-                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                        umma_pipeline_1.producer_commit(umma_prod_1)
-                        umma_prod_1.advance()
+                        umma_pipeline.producer_commit(umma_prod_state)
+                        umma_prod_state.advance()
+                    if cutlass.const_expr(self.bf16):
+                        kv_pipeline.consumer_release(kv_cons_state)
                     kv_cons_state.advance()
             elif is_math_warp:
                 self._run_math_warp(
@@ -709,7 +664,7 @@ class ScanSm100:
                     tidx,
                     tmem,
                     tmem_group_1_offset,
-                    umma_pipeline_math,
+                    umma_pipeline,
                     warpgroup_idx,
                 )
             elif is_store_warp:
@@ -771,9 +726,6 @@ class ScanSm100:
 
         epi_tidx = tidx % 128
         cC = cute.make_identity_tensor(epi_sub_mn)
-        kv_cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_kv_stages)
-        umma_cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_umma_stages)
-        store_prod_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 2)
 
         tAcc = tCtAcc_base[((None, None), 0, 0, None)]
         tAcc_epi = cute.flat_divide(tAcc, epi_sub_mn)
@@ -781,21 +733,62 @@ class ScanSm100:
         thr_copy_t2r = tiled_copy_t2r.get_slice(epi_tidx)
         tTR_tAcc_base = thr_copy_t2r.partition_S(tAcc_epi)
         tTR_cC = thr_copy_t2r.partition_D(cC)
-        tTR_rAcc = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
-        tTR_rAcc2 = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
-        tTR_rAcc3 = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
         m_coord = tTR_cC[0][0]
 
-        # Load all 4 x 32 = 128 scaled weights into registers once (zero SMEM weight reads in scan loop).
         row0 = warpgroup_idx * ROWS_PER_WG
         w_cache = cute.make_rmem_tensor(cute.make_layout((ROWS_PER_WG, NUM_HEADS), stride=(NUM_HEADS, 1)), Float32)
         q_pipeline.consumer_wait(q_cons_state)
         cute.arch.sync_warp()
+        packed_clamp = cutlass.Boolean(not self.bf16 and not self.dense)
         for r in cutlass.range_constexpr(ROWS_PER_WG):
             for h in cutlass.range_constexpr(NUM_HEADS):
-                factor = Float32(1.0) if (h // 4) % 4 == 2 else Float32(0.5)
-                w_cache[(r, h)] = sW[(row0 + r, h, 0)] * factor
+                w = sW[(row0 + r, h, 0)]
+                if cutlass.const_expr((h // 4) % 4 != 2):
+                    w = w * Float32(0.5)
+                elif cutlass.const_expr(not self.bf16 and not self.dense):
+                    half = mul_rn(w, Float32(0.5))
+                    packed_clamp = packed_clamp & (mul_rn(half, Float32(2.0)) == w)
+                w_cache[(r, h)] = w
 
+        if cutlass.const_expr(not self.bf16 and not self.dense):
+            if packed_clamp:
+                for r in cutlass.range_constexpr(ROWS_PER_WG):
+                    for h in cutlass.range_constexpr(NUM_HEADS):
+                        if cutlass.const_expr((h // 4) % 4 == 2):
+                            w_cache[(r, h)] = w_cache[(r, h)] * Float32(0.5)
+                self._reduce_tiles(
+                    num_tiles_256, tiled_copy_t2r, tTR_tAcc_base, tTR_cC, m_coord, w_cache, kv_pipeline,
+                    umma_pipeline_math, store_pipeline_math, sScales, sStoreScores, warpgroup_idx, True,
+                )
+            else:
+                self._reduce_tiles(
+                    num_tiles_256, tiled_copy_t2r, tTR_tAcc_base, tTR_cC, m_coord, w_cache, kv_pipeline,
+                    umma_pipeline_math, store_pipeline_math, sScales, sStoreScores, warpgroup_idx, False,
+                )
+        else:
+            self._reduce_tiles(
+                num_tiles_256, tiled_copy_t2r, tTR_tAcc_base, tTR_cC, m_coord, w_cache, kv_pipeline,
+                umma_pipeline_math, store_pipeline_math, sScales, sStoreScores, warpgroup_idx, False,
+            )
+
+        q_pipeline.consumer_release(q_cons_state)
+        q_cons_state.advance()
+        cute.arch.barrier(barrier_id=2, number_of_threads=self.num_math_threads)
+        tmem.relinquish_alloc_permit()
+        tmem.free(tmem_ptr)
+
+    @cute.jit
+    def _reduce_tiles(
+        self, num_tiles_256, tiled_copy_t2r, tTR_tAcc_base, tTR_cC, m_coord, w_cache, kv_pipeline,
+        umma_pipeline_math, store_pipeline_math, sScales, sStoreScores, warpgroup_idx,
+        packed_clamp: cutlass.Constexpr,
+    ):
+        kv_cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_kv_stages)
+        umma_cons_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_umma_stages)
+        store_prod_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 2)
+        tTR_rAcc = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
+        tTR_rAcc2 = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
+        tTR_rAcc3 = cute.make_rmem_tensor_like(tTR_cC, self.acc_dtype)
         for _t in cutlass.range(num_tiles_256, unroll=1):
             kv_stage = kv_cons_state.index
             for half in cutlass.range_constexpr(2):
@@ -805,12 +798,13 @@ class ScanSm100:
                 # Prefetch pair 0's first 16 heads (row 0 chunk 0, row 1 chunk 2) while reading scale.
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 0)], tTR_rAcc)
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 2)], tTR_rAcc2)
-                scale_val = sScales[(half * BLOCK_KV + m_coord, kv_stage)]
-                if cutlass.const_expr(half == 1):
-                    # UMMA already finished both halves of sKV before umma_pipeline arrived; scale_val is in reg.
-                    cute.arch.sync_warp()
-                    kv_pipeline.consumer_release(kv_cons_state)
-                    kv_cons_state.advance()
+                scale_val = Float32(1.0)
+                if cutlass.const_expr(not self.bf16):
+                    scale_val = sScales[(half * BLOCK_KV + m_coord, kv_stage)]
+                    if cutlass.const_expr(half == 1):
+                        cute.arch.sync_warp()
+                        kv_pipeline.consumer_release(kv_cons_state)
+                        kv_cons_state.advance()
 
                 scores = []
                 # Reduce 2 rows at a time (head-outer, row-inner -> 4 interleaved FMA chains, zero latency stalls).
@@ -836,6 +830,7 @@ class ScanSm100:
                         (Float32(0.0), Float32(0.0)),
                         (Float32(0.0), Float32(0.0)),
                         (Float32(0.0), Float32(0.0)),
+                        packed_clamp,
                     )
                     cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, c_base + 3)], b0)
                     if cutlass.const_expr(p == 0):
@@ -848,7 +843,9 @@ class ScanSm100:
                     a1_hi = b0.load()
                     if cutlass.const_expr(p == 0):
                         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 6)], b2)
-                    s00, s01, s10, s11 = self._reduce_16_pair(a0_hi, a1_hi, w_cache, r0, r1, 16, s00, s01, s10, s11)
+                    s00, s01, s10, s11 = self._reduce_16_pair(
+                        a0_hi, a1_hi, w_cache, r0, r1, 16, s00, s01, s10, s11, packed_clamp
+                    )
                     sx0, sy0 = cute.arch.add_packed_f32x2(s00, s01)
                     sx1, sy1 = cute.arch.add_packed_f32x2(s10, s11)
                     scores.append((sx0 + sy0) * scale_val)
@@ -864,22 +861,18 @@ class ScanSm100:
             store_pipeline_math.producer_commit(store_prod_state)
             store_prod_state.advance()
 
-        q_pipeline.consumer_release(q_cons_state)
-        q_cons_state.advance()
         store_pipeline_math.producer_tail(store_prod_state)
-        cute.arch.barrier(barrier_id=2, number_of_threads=self.num_math_threads)
-        tmem.relinquish_alloc_permit()
-        tmem.free(tmem_ptr)
 
     @cute.jit
     def _reduce_16_pair(
-        self, acc0, acc1, w_cache, r0: cutlass.Constexpr, r1: cutlass.Constexpr, h0: cutlass.Constexpr, s00, s01, s10, s11
+        self, acc0, acc1, w_cache, r0: cutlass.Constexpr, r1: cutlass.Constexpr, h0: cutlass.Constexpr,
+        s00, s01, s10, s11, packed_clamp: cutlass.Constexpr,
     ):
         """Bit-exact head reduction for 16 heads [h0, h0 + 16) of two rows (r0, r1) interleaved
         head-outer, row-inner so four independent packed FMA chains hide all FMA latency."""
         for j in cutlass.range_constexpr(0, 16, 4):
             h = h0 + j
-            if cutlass.const_expr((h // 4) % 4 != 2):
+            if cutlass.const_expr(packed_clamp or (h // 4) % 4 != 2):
                 a0_0, a0_1 = cute.arch.add_packed_f32x2(
                     (acc0[j], acc0[j + 1]), (abs_f32(acc0[j]), abs_f32(acc0[j + 1]))
                 )

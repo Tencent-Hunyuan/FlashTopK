@@ -42,7 +42,8 @@ from .refine_sm90 import MAX_BLOCKS as REFINE_SM90_MAX_BLOCKS
 from .refine_sm90 import RefineSm90
 from .scan_sm100 import ScanSm100
 from .scan_sm90 import ScanSm90
-from .prologue import EST_WORDS, Decide, SampleGather
+from .plan_sm100 import ROWS as PLAN_ACTIVITY_ROWS, PlanHeadActivity
+from .prologue import EST_WORDS, PLAN_SAMPLES, Decide, SampleGather
 from .seed_prep import SeedPrep
 from .selection import CANDIDATES, DENSE, HEALTH_WORDS, RECOVERY_ROWS, STAGED, Select
 from .triage import Triage
@@ -59,6 +60,32 @@ def make_fake_tensor(dtype, shape, divisibility=1, leading_dim=-1):
 
 def _stream():
     return cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+
+
+@functools.cache
+def _compile_plan_activity(bf16: bool, estimate: bool):
+    rows, heads = cute.sym_int(), cute.sym_int()
+    elem = _elem(bf16)
+    return cute.compile(
+        PlanHeadActivity(bf16, estimate),
+        make_fake_tensor(elem, (heads, HEAD_DIM), divisibility=16),
+        make_fake_tensor(elem, (PLAN_SAMPLES, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Int32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Int32, (rows,)),
+        make_fake_tensor(Int32, (rows,)),
+        make_fake_tensor(Float32, (rows, NUM_HEADS), divisibility=4),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+def plan_head_activity(q, keys, cols, ks, ke, rates, flag, num_rows, stride, estimate, skip_est, bf16):
+    groups = (num_rows + PLAN_ACTIVITY_ROWS - 1) // PLAN_ACTIVITY_ROWS
+    _compile_plan_activity(bf16, estimate)(
+        as_operand(q).contiguous().view(-1, HEAD_DIM), as_operand(keys), cols, ks, ke, rates,
+        ks[:1] if flag is None else flag, q.shape[0], groups, stride, int(skip_est), int(flag is not None),
+    )
 
 
 def scan_kv_splits(num_q: int, seq_len_kv: int, sm_count: int) -> int:
@@ -218,7 +245,7 @@ def _scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket,
 def _compile_prune_sm100(bf16: bool, cols: int = PRUNE_COLS):
     num_q, pair_heads, seq_len_kv, num_scales, num_words = (cute.sym_int() for _ in range(5))
     elem = _elem(bf16)
-    w_cols = 20 if cols == PRUNE_COLS else (24 if bf16 else 28)
+    w_cols = cols if bf16 else cols + 4
     return cute.compile(
         PruneSm100(bf16=bf16, cols=cols),
         make_fake_tensor(elem, (seq_len_kv, HEAD_DIM), divisibility=16),
@@ -291,10 +318,16 @@ def _mask_sm100(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin
     cols = _prune_cols(w_prune)
     block_q = prune_block_q(cols, bf16=bf16)
     flag_t = ks[:1] if flag is None else flag
+    props = torch.cuda.get_device_properties(kv.device)
+    cache_bytes = getattr(props, "L2_cache_size", 0)
+    bytes_per_split = cache_bytes * 3 // 4
+    key_bytes = kv.numel() * kv.element_size() + 8 * seq_len_kv
+    min_splits = max(1, math.ceil(key_bytes / bytes_per_split)) if bytes_per_split else 1
+    num_splits = prune_kv_splits(num_q, seq_len_kv, block_q, min_splits, props.multi_processor_count)
     _compile_prune_sm100(bf16, cols)(
         as_operand(kv), as_operand(q_prune).view(-1, HEAD_DIM, 1), w_prune, _pruning_scales(kv, kv_scales, knsc),
         knsc.reshape(-1), ks, ke, origin, inv_delta, th_bucket, allowance, mask.view(-1), flag_t, num_q, seq_len_kv,
-        mask.shape[1], prune_kv_splits(num_q, seq_len_kv, block_q, 1, sm_count(kv.device.index)), expected_flag,
+        mask.shape[1], num_splits, expected_flag,
     )
 
 
@@ -303,7 +336,8 @@ def _refine_sm100(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_del
     num_q, seq_len_kv = q.shape[0], kv.shape[0]
     bf16 = kv_scales is None
     mask_blocks = mask.shape[1]
-    bq = PRUNE_BLOCK_Q if (block_q == PRUNE_BLOCK_Q and seq_len_kv >= 256 * 1024) else REFINE_BLOCK_Q
+    # On FP8, refine each eight-row mask separately to avoid scoring the other half's survivors.
+    bq = PRUNE_BLOCK_Q if (bf16 and block_q == PRUNE_BLOCK_Q and seq_len_kv >= 256 * 1024) else REFINE_BLOCK_Q
     min_splits = math.ceil(mask_blocks / refine_max_blocks(bf16, bq))
     flag_t = ks[:1] if flag is None else flag
     _compile_refine_sm100(bf16, bq)(
@@ -800,6 +834,8 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
         for single_split in (True, False):
             _compile_scan_sm100(single_split, bf16, False)
         _compile_scan_sm100(False, bf16, True)
+        _compile_plan_activity(bf16, True)
+        _compile_plan_activity(bf16, False)
         _compile_prune_sm100(bf16, PRUNE_COLS)
         _compile_prune_sm100(bf16, PRUNE_COLS_24)
         _compile_refine_sm100(bf16, REFINE_BLOCK_Q)

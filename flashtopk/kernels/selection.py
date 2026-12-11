@@ -280,45 +280,50 @@ class Select:
         lo0, lo1, lo2, lo3 = load_shared_v4_b32(hist + w_base * 4)
         hi0, hi1, hi2, hi3 = load_shared_v4_b32(hist + (w_base + 4) * 4)
         words_desc = (hi3, hi2, hi1, hi0, lo3, lo2, lo1, lo0)
-        counts_hi = []
-        counts_lo = []
-        mine = Int32(0)
+        # A row has at most FAST_MAX entries, so neither half of the packed sum can carry.
+        packed_total = Int32(0)
         for k in cutlass.range_constexpr(8):
-            word = words_desc[k]
-            chi = (word >> 16) & 0xFFFF
-            clo = word & 0xFFFF
-            counts_hi.append(chi)
-            counts_lo.append(clo)
-            mine = mine + chi + clo
+            packed_total = packed_total + words_desc[k]
+        mine = (packed_total & 0xFFFF) + (packed_total >> 16)
         incl, _ = block_inclusive_scan_i32(mine, sScan, tid)
         running = incl - mine
         my_max_above = Int32(0)
-        packed_desc = []
-        for k in cutlass.range_constexpr(8):
-            w_idx = w_base + (7 - k)
-            b_hi = w_idx * 2 + 1
-            b_lo = w_idx * 2
-            chi = counts_hi[k]
-            clo = counts_lo[k]
-            off_hi = running
-            if (running < K) & (K <= running + chi):
-                sState[0] = b_hi
-                sState[1] = running
-                sState[2] = chi
-            if running + chi < K:
-                my_max_above = max(my_max_above, chi)
-            running = running + chi
-            off_lo = running
-            if (running < K) & (K <= running + clo):
-                sState[0] = b_lo
-                sState[1] = running
-                sState[2] = clo
-            if running + clo < K:
-                my_max_above = max(my_max_above, clo)
-            running = running + clo
-            packed_desc.append(((off_hi & 0xFFFF) << 16) | (off_lo & 0xFFFF))
-        store_shared_v4_b32(hist + w_base * 4, packed_desc[7], packed_desc[6], packed_desc[5], packed_desc[4])
-        store_shared_v4_b32(hist + (w_base + 4) * 4, packed_desc[3], packed_desc[2], packed_desc[1], packed_desc[0])
+        if running < K:
+            packed_desc = []
+            for k in cutlass.range_constexpr(8):
+                word = words_desc[k]
+                chi = word >> 16
+                clo = word & 0xFFFF
+                off_lo = running + chi
+                end = off_lo + clo
+                my_max_above = max(my_max_above, select_i32(off_lo < K, chi, Int32(0)))
+                my_max_above = max(my_max_above, select_i32(end < K, clo, Int32(0)))
+                packed_desc.append((running << 16) | off_lo)
+                running = end
+            store_shared_v4_b32(hist + w_base * 4, packed_desc[7], packed_desc[6], packed_desc[5], packed_desc[4])
+            store_shared_v4_b32(hist + (w_base + 4) * 4, packed_desc[3], packed_desc[2], packed_desc[1], packed_desc[0])
+            if incl >= K:
+                pivot = Int32(0)
+                count_above = Int32(0)
+                pivot_count = Int32(0)
+                for k in cutlass.range_constexpr(8):
+                    w_idx = w_base + (7 - k)
+                    word = words_desc[k]
+                    chi = word >> 16
+                    clo = word & 0xFFFF
+                    off_hi = packed_desc[k] >> 16
+                    off_lo = packed_desc[k] & 0xFFFF
+                    crosses_hi = (off_hi < K) & (off_lo >= K)
+                    crosses_lo = (off_lo < K) & (off_lo + clo >= K)
+                    pivot = select_i32(crosses_hi, w_idx * 2 + 1, pivot)
+                    pivot = select_i32(crosses_lo, w_idx * 2, pivot)
+                    count_above = select_i32(crosses_hi, off_hi, count_above)
+                    count_above = select_i32(crosses_lo, off_lo, count_above)
+                    pivot_count = select_i32(crosses_hi, chi, pivot_count)
+                    pivot_count = select_i32(crosses_lo, clo, pivot_count)
+                sState[0] = pivot
+                sState[1] = count_above
+                sState[2] = pivot_count
         wm = my_max_above
         for off in cutlass.range_constexpr(5):
             wm = max(wm, cute.arch.shuffle_sync_bfly(wm, 1 << off))

@@ -43,6 +43,7 @@ DENSE_DIRECT_MAX_KEYS = 8192
 # A sampled row's gate starts at about GATE_SLACK * topk candidates (recovery covers a miss), and no tighter than
 # the K_MIN-th best sample.
 GATE_SLACK = 2.0
+GATE_SLACK_FP8 = 1.80
 K_MIN = 32
 # A row read whole aims its gate at its (topk + SEED_MARGIN)-th best key, so a gate bucket of exactly topk keys
 # cannot drop the topk-th.
@@ -395,7 +396,7 @@ class Selector:
         th_bucket = self._th_bucket[:num_q]
         lo, hi = self._lo[:num_q], self._hi[:num_q]
         seed_topk = min(topk + SEED_MARGIN, cap)
-        slack = GATE_SLACK * topk
+        slack = (GATE_SLACK if kv_scales is None else GATE_SLACK_FP8) * topk
         pruned = False
         estimate = None
 

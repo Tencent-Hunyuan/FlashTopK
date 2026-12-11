@@ -103,6 +103,7 @@ class SampleGather:
 
 
 EST_GROUP = 8  # the refine's row group (refine_sm90 / refine_sm100 BLOCK_Q)
+PLAN_SAMPLES = 256
 EST_WORDS = 16  # an estimate row's in-window mask over the 256 sample keys (8 words), then its past-the-gate mask
 
 

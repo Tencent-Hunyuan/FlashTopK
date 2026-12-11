@@ -59,6 +59,7 @@ SCREEN_ROUNDING = 2.0**-14
 # in the folded weights, the residuals and the aggregate; 2^-17 of that mass covers it four times over.
 _PLAN_ROUNDING = 2.0**-17
 _PLAN_SAMPLES = 256
+_FP8_FINISH_SAMPLES = 64
 # One row group (EST_GROUP rows: the refine's, a key is scored for the whole group or not at all) in this many makes
 # the estimate, which so plans one row in EST_GROUPS, and at most EST_MAX_GROUPS groups spread over the call (their
 # planning is the estimate's cost). An estimate row leaves two 256-bit masks over the sample keys
@@ -82,6 +83,8 @@ def _operand_row(row, col, LAYOUT: tl.constexpr, NCOL: tl.constexpr, HAS_LIN: tl
     if LAYOUT == 1:
         wg = row // 8
         lr = row % 8
+        if (not HAS_LIN) and (NCOL == 16):
+            return wg * (8 * NCOL) + col * 8 + lr
         p = lr // 2
         pr = lr % 2
         main_off = p * (2 * NCOL) + col * 2 + pr
@@ -108,6 +111,7 @@ def _plan_kernel(
     KSCALE,  # [S] fp32 their kv scales (ones for bf16)
     KNSC,  # [S] fp32 their scale * ||k|| (_key_norm_kernel)
     COLS,  # [S] int32 their positions
+    ACTIVITY,  # [num_q, H] fp32 head activation rates from PlanHeadActivity (SM100)
     STARTS,
     ENDS,
     ORIGIN,  # [num_q] the seed gate's bucket map, as the scan reads it
@@ -131,21 +135,25 @@ def _plan_kernel(
     H: tl.constexpr,
     R: tl.constexpr,
     S: tl.constexpr,
+    SAMPLE_STEP: tl.constexpr,
     G: tl.constexpr,
     BF16: tl.constexpr,  # bf16 operands: the aggregate as two bf16 rows (scale 1)
     LAYOUT: tl.constexpr,  # the operand's layout (_operand_row)
     HOIST_K: tl.constexpr,  # hoist shared k_samples/cols outside persistent row loop (big win on BF16)
+    USE_ACTIVITY: tl.constexpr,
+    NEED_ESTIMATE: tl.constexpr,
 ):
     if gated != 0:
         if tl.load(FLAG) != target_flag:
             return
     d = tl.arange(0, 128)
     s = tl.arange(0, S)
+    sample = s * SAMPLE_STEP
     n_progs = tl.num_programs(0).to(tl.int64)
     pid_start = tl.program_id(0).to(tl.int64)
     if HOIST_K:
-        k8_h = tl.load(KS + s[:, None] * 128 + d[None, :])
-        cols_h = tl.load(COLS + s)
+        k8_h = tl.load(KS + sample[:, None] * 128 + d[None, :])
+        cols_h = tl.load(COLS + sample)
     for pid in range(pid_start, total_pids.to(tl.int64), n_progs):
         row = pid
         if estimate != 0:
@@ -160,7 +168,7 @@ def _plan_kernel(
             if row >= num_q:
                 if (write_plan != 0) & (row < padded):
                     c = tl.arange(0, H)
-                    has_lin: tl.constexpr = (LAYOUT == 1) and not (BF16 and (R + 2 == 24))
+                    has_lin: tl.constexpr = (LAYOUT == 1) and not BF16
                     wcols = (R + 4) if has_lin else (R + 2)
                     tl.store(QS + _operand_row(row, c, LAYOUT, R + 2, has_lin)[:, None] * 128 + d[None, :],
                              tl.zeros([H, 128], dtype=QS.dtype.element_ty), mask=(c < wcols)[:, None])
@@ -172,19 +180,22 @@ def _plan_kernel(
                 qn = tl.sqrt(tl.sum(q * q, axis=1))
 
                 # Activation rate of each head on the in-window samples.
-                if HOIST_K:
-                    k8 = k8_h
-                    cols = cols_h
+                if USE_ACTIVITY:
+                    p = tl.load(ACTIVITY + row * H + h)
                 else:
-                    k8 = tl.load(KS + s[:, None] * 128 + d[None, :])
-                    cols = tl.load(COLS + s)
-                ks = tl.load(STARTS + row)
-                ke = tl.load(ENDS + row)
-                inwin = (cols >= ks) & (cols < ke)
-                act = tl.dot(q8, tl.trans(k8)) > 0
-                n_in = tl.sum(inwin.to(tl.float32), axis=0)
-                p = tl.sum((act & inwin[None, :]).to(tl.float32), axis=1) / tl.maximum(n_in, 1.0)
-                p = tl.where(n_in > 0, p, 0.5)
+                    if HOIST_K:
+                        k8 = k8_h
+                        cols = cols_h
+                    else:
+                        k8 = tl.load(KS + sample[:, None] * 128 + d[None, :])
+                        cols = tl.load(COLS + sample)
+                    ks = tl.load(STARTS + row)
+                    ke = tl.load(ENDS + row)
+                    inwin = (cols >= ks) & (cols < ke)
+                    act = tl.dot(q8, tl.trans(k8)) > 0
+                    n_in = tl.sum(inwin.to(tl.float32), axis=0)
+                    p = tl.sum((act & inwin[None, :]).to(tl.float32), axis=1) / tl.maximum(n_in, 1.0)
+                    p = tl.where(n_in > 0, p, 0.5)
 
                 # Retained heads: every positive head first (by w |q|), then negative ones by |w| |q| min(p, 1 - p);
                 # a head's slot is its rank.
@@ -201,36 +212,73 @@ def _plan_kernel(
                 omit_neg = neg & ~kept
 
                 wt = tl.where(kept, w, 0.0)
+                fold_residual: tl.constexpr = (LAYOUT == 1) and not BF16
+                if fold_residual:
+                    residual_weights = tl.zeros([H], dtype=tl.float32)
+                    residual_mass = tl.full((), 0.0, tl.float32)
                 e = tl.sum(tl.zeros([H], dtype=tl.float32), axis=0)
                 if tl.sum(omit_pos.to(tl.int32), axis=0) > 0:
                     qb = q8.to(tl.bfloat16)
                     gram = tl.dot(qb, tl.trans(qb))  # [H, H]
+                    anchor_dot = tl.abs(gram) if fold_residual else tl.maximum(gram, 0.0)
                     gain = tl.where(
                         kept[None, :],
-                        tl.maximum(gram, 0.0) * tl.maximum(gram, 0.0) / tl.maximum(qn * qn, 1e-30)[None, :],
+                        anchor_dot * anchor_dot / tl.maximum(qn * qn, 1e-30)[None, :],
                         -1.0,
                     )
                     anchor = tl.argmax(gain, axis=1)
                     onehot = (hh == anchor[:, None]).to(tl.float32)  # [h, anchor]
                     g_anchor = tl.sum(gram * onehot, axis=1)
                     n_anchor = tl.sum((qn * qn)[None, :] * onehot, axis=1)
-                    alpha = tl.where(omit_pos, tl.maximum(g_anchor, 0.0) / tl.maximum(n_anchor, 1e-30), 0.0)
-                    wt += tl.sum(onehot * (w * alpha)[:, None], axis=0)
+                    if not fold_residual:
+                        g_anchor = tl.maximum(g_anchor, 0.0)
+                    alpha = tl.where(omit_pos, g_anchor / tl.maximum(n_anchor, 1e-30), 0.0)
+                    if fold_residual:
+                        # Select the retained head that explains the most residual energy.
+                        q_anchor = tl.load(Q + row * H * 128 + anchor[:, None] * 128 + d[None, :])
+                        anchor_gram = tl.dot(q_anchor.to(tl.bfloat16), tl.trans(qb))
+                        anchor_coeff = anchor_gram / tl.maximum(n_anchor[:, None], 1e-30)
+                        norm_sq = (qn * qn)[None, :]
+                        ortho_sq = norm_sq - anchor_coeff * anchor_gram
+                        res_dot = gram - alpha[:, None] * anchor_gram
+                        eligible = kept[None, :] & (hh != anchor[:, None]) & (ortho_sq > 0.0625 * norm_sq)
+                        gain2 = tl.where(eligible, res_dot * res_dot / tl.maximum(ortho_sq, 1e-30), -1.0)
+                        anchor2 = tl.argmax(gain2, axis=1)
+                        onehot2 = hh == anchor2[:, None]
+                        beta = tl.sum(tl.where(onehot2 & eligible, res_dot / tl.maximum(ortho_sq, 1e-30), 0.0), axis=1)
+                        beta = tl.where(omit_pos, beta, 0.0)
+                        alpha -= beta * tl.sum(tl.where(onehot2, anchor_coeff, 0.0), axis=1)
+                    added = tl.sum(onehot * (w * tl.abs(alpha))[:, None], axis=0)
+                    if fold_residual:
+                        added += tl.sum(onehot2 * (w * tl.abs(beta))[:, None], axis=0)
+                    wt += added
                     # On BF16, qb is already bf16 so in-register Tensor Core gather avoids scattered global loads with no
                     # extra SMEM tile; on FP8, keep the direct load so FP8 occupancy stays maximal when omit_pos == 0.
                     if BF16:
                         q_anchor = tl.dot(onehot.to(tl.bfloat16), qb)
-                    else:
+                    elif not fold_residual:
                         q_anchor = tl.load(Q + row * H * 128 + anchor[:, None] * 128 + d[None, :]).to(tl.float32)
-                    v = tl.where(omit_pos[:, None], w[:, None] * (q - alpha[:, None] * q_anchor), 0.0)
+                    residual = q - alpha[:, None] * q_anchor.to(tl.float32)
+                    if fold_residual:
+                        q_anchor2 = tl.load(Q + row * H * 128 + anchor2[:, None] * 128 + d[None, :]).to(tl.float32)
+                        residual -= beta[:, None] * q_anchor2
+                    v = tl.where(omit_pos[:, None], w[:, None] * residual, 0.0)
                     vn = tl.sqrt(tl.sum(v * v, axis=1))
                     e_sep = tl.sum(vn, axis=0)
                     v0 = v.to(tl.bfloat16)
                     v1 = (v - v0.to(tl.float32)).to(tl.bfloat16)
                     gv01 = tl.dot(v0, tl.trans(v1))
                     gv = tl.dot(v0, tl.trans(v0)) + (gv01 + tl.trans(gv01))
-                    e_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + 2.0**-12 * e_sep * e_sep)
-                    e = tl.minimum(e_sep, e_joint)
+                    gram_slack = 2.0**-12 * e_sep * e_sep
+                    if fold_residual:
+                        # Project the absolute half onto the retained head and keep the original linear half.
+                        residual_weights = 0.5 * (tl.where(omit_pos, w, 0.0) - added)
+                        residual_mass = e_sep
+                        e_joint = tl.sqrt(tl.sum(tl.sum(tl.abs(gv), axis=1), axis=0) + gram_slack)
+                        e = 0.5 * tl.minimum(e_sep, e_joint)
+                    else:
+                        e_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + gram_slack)
+                        e = tl.minimum(e_sep, e_joint)
 
                 # The negative aggregate as two rows of the operand type: the high part and its rounding error, over
                 # power-of-two scales for FP8 (scale 1 for BF16, whose range is FP32's).
@@ -253,38 +301,41 @@ def _plan_kernel(
                 quant = tl.sqrt(tl.sum((a - hi - lo) * (a - hi - lo), axis=0))
                 an = tl.sqrt(tl.sum(hi * hi, axis=0)) + tl.sqrt(tl.sum(lo * lo, axis=0))
 
-                has_lin: tl.constexpr = (LAYOUT == 1) and not (BF16 and (R + 2 == 24))
+                has_lin: tl.constexpr = (LAYOUT == 1) and not BF16
                 if has_lin:
-                    q_lin = tl.sum((0.5 * wt)[:, None] * q, axis=0)
-                    if BF16:
-                        lin_scale_hi = tl.sum(tl.zeros([H], dtype=tl.float32), axis=0) + 1.0
-                        lin_scale_lo = lin_scale_hi
-                        lin8_hi = q_lin.to(tl.bfloat16)
-                        l_hi = lin8_hi.to(tl.float32)
-                        lin8_lo = (q_lin - l_hi).to(tl.bfloat16)
-                        l_lo = lin8_lo.to(tl.float32)
-                    else:
-                        lin_scale_hi = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(q_lin), axis=0), 1e-30) / 448.0)))
-                        lin8_hi = (q_lin / lin_scale_hi).to(tl.float8e4nv)
-                        l_hi = lin8_hi.to(tl.float32) * lin_scale_hi
-                        lin_scale_lo = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(q_lin - l_hi), axis=0), 1e-30) / 448.0)))
-                        lin8_lo = ((q_lin - l_hi) / lin_scale_lo).to(tl.float8e4nv)
-                        l_lo = lin8_lo.to(tl.float32) * lin_scale_lo
+                    linear_weights = tl.where(kept | omit_pos, w, 0.0)
+                    q_lin = tl.sum((0.5 * linear_weights)[:, None] * q, axis=0)
+                    lin_scale_hi = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(q_lin), axis=0), 1e-30) / 448.0)))
+                    lin8_hi = (q_lin / lin_scale_hi).to(tl.float8e4nv)
+                    l_hi = lin8_hi.to(tl.float32) * lin_scale_hi
+                    lin_scale_lo = tl.exp2(
+                        tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(q_lin - l_hi), axis=0), 1e-30) / 448.0))
+                    )
+                    lin8_lo = ((q_lin - l_hi) / lin_scale_lo).to(tl.float8e4nv)
+                    l_lo = lin8_lo.to(tl.float32) * lin_scale_lo
                     quant_lin = tl.sqrt(tl.sum((q_lin - l_hi - l_lo) * (q_lin - l_hi - l_lo), axis=0))
                     lin_norm = tl.sqrt(tl.sum(l_hi * l_hi, axis=0)) + tl.sqrt(tl.sum(l_lo * l_lo, axis=0))
-                    mass = tl.sum(tl.abs(w) * qn, axis=0) + tl.sum(tl.abs(wt) * qn, axis=0) + an + lin_norm + e
+                    mass = (tl.sum(tl.abs(w) * qn, axis=0) + tl.sum(tl.abs(wt) * qn, axis=0)
+                            + an + lin_norm + e + residual_mass)
                     allow = (e + quant + quant_lin) * (1.0 + 2.0**-20) + rounding * mass
                 else:
                     mass = tl.sum(tl.abs(w) * qn, axis=0) + tl.sum(tl.abs(wt) * qn, axis=0) + an + e
                     allow = (e + quant) * (1.0 + 2.0**-20) + rounding * mass
                 allow = tl.where(allow < float("inf"), allow, float("inf"))
 
-                if est_row:
+                if NEED_ESTIMATE and ((SAMPLE_STEP == 1) & est_row):
+                    if USE_ACTIVITY:
+                        cols = tl.load(COLS + s)
+                        ks = tl.load(STARTS + row)
+                        ke = tl.load(ENDS + row)
+                        inwin = (cols >= ks) & (cols < ke)
                     if not HOIST_K:
                         k8 = tl.load(KS + s[:, None] * 128 + d[None, :])
                     dots = tl.dot(q8, tl.trans(k8))  # [H, S]
                     reduced = tl.sum(wt[:, None] * tl.maximum(dots, 0.0), axis=0) - tl.maximum(
                         tl.sum(agg[:, None] * dots, axis=0), 0.0)
+                    if fold_residual:
+                        reduced += tl.sum(residual_weights[:, None] * dots, axis=0)
                     bound = tl.load(KSCALE + s) * reduced + allow * tl.load(KNSC + s)
                     inv = tl.load(INV + row)
                     c0 = -tl.load(ORIGIN + row) * inv
@@ -355,8 +406,27 @@ def _plan_sample_cols(nk: int, device_index: int) -> Tuple[torch.Tensor, torch.T
 
 def _plan_layout_cols(layout: int, bf16: bool, cols: int) -> Tuple[bool, int, int]:
     """Return ``(has_lin, q_rows_per_q, w_cols)`` for layout 1 (SM100) or 2 (SM90)."""
-    has_lin = layout == 1 and not (bf16 and cols == PRUNE_COLS_24)
+    has_lin = layout == 1 and not bf16
     return has_lin, (cols + 2 if has_lin else cols), (cols + 4 if has_lin else cols)
+
+
+@triton.jit
+def _gather_plan_samples(KV, SCALES, COLS, KEYS, KEY_SCALES, NORMS, row_stride, dim_stride,
+                         HAS_SCALES: tl.constexpr, BLOCK: tl.constexpr):
+    s = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    d = tl.arange(0, 128)
+    col = tl.load(COLS + s).to(tl.int64)
+    key = tl.load(KV + col[:, None] * row_stride + d[None, :] * dim_stride)
+    tl.store(KEYS + s[:, None] * 128 + d[None, :], key)
+    key_f32 = key.to(tl.float32)
+    norm = tl.sqrt(tl.sum(key_f32 * key_f32, axis=1))
+    if HAS_SCALES:
+        scale = tl.load(SCALES + col).to(tl.float32)
+        norm = norm * scale
+    else:
+        scale = tl.full([BLOCK], 1.0, tl.float32)
+    tl.store(KEY_SCALES + s, scale)
+    tl.store(NORMS + s, norm * (1.0 + 2.0**-20))
 
 
 class _Plan:
@@ -371,6 +441,9 @@ class _Plan:
         self.ncols = cols
         self.alloc_cols = PRUNE_COLS_24 if three_way else cols
         self.layout = 2 if torch.cuda.get_device_capability(dev)[0] == 9 else 1
+        self.activity = torch.empty_like(weights) if (self.layout == 1 and num_q > 64) else None
+        self.activity_estimated = False
+        self.activity_complete = False
         group = 16
         self.bf16 = kv_scales is None
         self.padded = triton.cdiv(num_q, group) * group
@@ -387,19 +460,15 @@ class _Plan:
             inv_delta = torch.zeros(num_q, dtype=torch.float32, device=dev)
             th_bucket = torch.zeros(num_q, dtype=torch.int32, device=dev)
         self.cols, picked = _plan_sample_cols(nk, dev.index)
-        self.k_samples = kv[picked].contiguous()
-        if self.bf16:
-            self.s_samples = launch.unit_scales(kv)[:_PLAN_SAMPLES]
-        else:
-            self.s_samples = kv_scales.reshape(-1)[picked].float().contiguous()
+        self.k_samples = torch.empty((_PLAN_SAMPLES, dim), dtype=kv.dtype, device=dev)
+        self.s_samples = torch.empty(_PLAN_SAMPLES, dtype=torch.float32, device=dev)
         # Padded to 4 floats, as the TMA of every per-key vector reads.
         self.knsc = torch.empty((nk + 3) // 4 * 4, dtype=torch.float32, device=dev)
-        # The samples' scale * ||k||, by the kernel and arithmetic of the full table (knsc[picked]). The samples are
-        # gathered once here: a plan kernel reading them from their scattered rows took a fifth longer on SM90.
         self.knsc_samples = torch.empty(_PLAN_SAMPLES, dtype=torch.float32, device=dev)
-        _key_norm_kernel[(triton.cdiv(_PLAN_SAMPLES, 64),)](
-            self.k_samples, self.s_samples, self.knsc_samples, _PLAN_SAMPLES, _PLAN_SAMPLES, self.knsc_samples,
-            BLOCK=64, GATED=False, HAS_SCALES=not self.bf16,
+        _gather_plan_samples[(_PLAN_SAMPLES // 4,)](
+            kv, self.s_samples if self.bf16 else kv_scales.reshape(-1), picked,
+            self.k_samples, self.s_samples, self.knsc_samples, *kv.stride(),
+            HAS_SCALES=not self.bf16, BLOCK=4, num_warps=4,
         )
         self.kv_scales = kv_scales
         self.args = (q, weights, ks, ke, origin, inv_delta, th_bucket)
@@ -426,7 +495,25 @@ class _Plan:
         w_view = self.w_prune[: num_q * wc].view(num_q, wc)
         total_pids = self.est_rows if estimate else self.padded
         sms = launch.sm_count(q.device.index)
-        hoist_k = self.bf16
+        use_activity = self.activity is not None
+        need_estimate = not use_activity or estimate or flag is None
+        stride = estimate_stride(num_q)
+        fuse_finish = use_activity and not self.bf16 and flag is not None and not estimate
+        need_activity = (
+            use_activity and not fuse_finish and not self.activity_complete
+            and (not estimate or not self.activity_estimated)
+        )
+        if need_activity:
+            launch.plan_head_activity(
+                q, self.k_samples, self.cols, ks, ke, self.activity, flag,
+                self.est_rows if estimate else num_q, stride, estimate,
+                not estimate and self.activity_estimated, self.bf16,
+            )
+            self.activity_estimated = self.activity_estimated or estimate
+            self.activity_complete = not estimate
+        hoist_k = self.bf16 and not use_activity
+        # On FP8 finish (device already chose path), 64 strided samples guide head selection cleanly.
+        samples = _FP8_FINISH_SAMPLES if fuse_finish else _PLAN_SAMPLES
         if hoist_k and not estimate:
             grid = min(total_pids, 2 * sms)
         elif flag is not None and not estimate:
@@ -434,12 +521,15 @@ class _Plan:
         else:
             grid = total_pids
         _plan_kernel[(grid,)](
-            q, weights, self.k_samples, self.s_samples, self.knsc_samples, self.cols, ks, ke, origin, inv_delta,
+            q, weights, self.k_samples, self.s_samples, self.knsc_samples, self.cols,
+            self.activity if use_activity else weights, ks, ke, origin, inv_delta,
             th_bucket, q_view, w_view, self.allowance, est_buf, ks if flag is None else flag,
             num_q, self.padded, total_pids, SCREEN_ROUNDING + _PLAN_ROUNDING, int(estimate), int(flag is not None),
-            estimate_stride(num_q), target_flag, int(skip_est), int(write_plan),
-            H=q.shape[1], R=c - 2, S=_PLAN_SAMPLES, G=EST_GROUP, BF16=self.bf16,
-            LAYOUT=self.layout, HOIST_K=hoist_k, num_warps=4, num_stages=1,
+            stride, target_flag, int(skip_est), int(write_plan),
+            H=q.shape[1], R=c - 2, S=samples, SAMPLE_STEP=_PLAN_SAMPLES // samples, G=EST_GROUP, BF16=self.bf16,
+            LAYOUT=self.layout, HOIST_K=hoist_k, USE_ACTIVITY=use_activity and not fuse_finish,
+            NEED_ESTIMATE=need_estimate,
+            num_warps=4, num_stages=1,
         )
 
     def scales_or(self, kv: torch.Tensor) -> torch.Tensor:
@@ -573,6 +663,7 @@ def pruning_workspace_bytes(num_q: int, seq_len_kv: int, dtype: torch.dtype, arc
         padded * alloc_q_per_row * 128 * elem_bytes
         + num_q * alloc_w_cols * 4
         + num_q * 4
+        + (num_q * 32 * 4 if (arch_major == 10 and num_q > 64) else 0)
         + (2 if three_way else 1) * est_rows * EST_WORDS * 4
         + _PLAN_SAMPLES * (128 * elem_bytes + 8)
         + knsc_elems * 4
