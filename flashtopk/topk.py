@@ -133,7 +133,7 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
     selector_bytes = (
         arena
         + scores
-        + max_rows * (14 * 4)
+        + max_rows * ((16 if dtype == torch.bfloat16 else 14) * 4)
         + SAMPLE_LEN * (HEAD_DIM * elem_bytes + 4)
         + RECOVERY_ROWS * (NUM_HEADS * HEAD_DIM * elem_bytes + NUM_HEADS * 4 + 3 * 4)
         + rec_stage
@@ -144,7 +144,16 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
     if max_kv > 0 and (pruning == "always" or (pruning == "adaptive" and will_prune(max_rows, max_kv, dtype=dtype,
                                                                                     device=dev_idx))):
         three_way = pruning == "adaptive" and arch_major == 10 and max_kv >= planner.THREE_WAY_MIN_KEYS
-        prune_bytes = planner.pruning_workspace_bytes(max_rows, max_kv, dtype, arch_major, three_way=three_way)
+        enable_k64 = (
+            three_way
+            and dtype == torch.bfloat16
+            and max_kv >= planner.K64_MIN_KEYS
+            and max_rows * max_kv >= planner.K64_MIN_WORK
+            and os.environ.get("FLASHTOPK_K64", "1") != "0"
+        )
+        prune_bytes = planner.pruning_workspace_bytes(
+            max_rows, max_kv, dtype, arch_major, three_way=three_way, enable_k64=enable_k64
+        )
     sm90_q_bytes = (
         math.ceil(max_rows / NEXT_N) * NEXT_N * NUM_HEADS * HEAD_DIM * elem_bytes
         if arch_major == 9
@@ -194,7 +203,13 @@ class Info:
     def prune_cols(self) -> int:
         """Pruning width taken by the call: 0 (full scan), 16, or 24."""
         code = int(self._pruned) if isinstance(self._pruned, (bool, int)) else int(self._pruned[0])
-        return PRUNE_COLS_24 if code == 2 else (16 if code else 0)
+        return PRUNE_COLS_24 if code in (2, 4) else (16 if code else 0)
+
+    @property
+    def prune_head_dim(self) -> int:
+        """Pruning head dimension taken by the call: 0 (full scan), 64 (BF16 SVD-Q), or 128."""
+        code = int(self._pruned) if isinstance(self._pruned, (bool, int)) else int(self._pruned[0])
+        return 64 if code in (3, 4) else (HEAD_DIM if code else 0)
 
     @property
     def estimate(self) -> Optional[float]:
@@ -277,6 +292,8 @@ class Selector:
         self._scan_ks = torch.empty(max_rows, **i32)
         self._prune_ks = torch.empty(max_rows, **i32)
         self._prune24_ks = torch.empty(max_rows, **i32)
+        self._prune16_k64_ks = torch.empty(max_rows, **i32) if self.dtype == torch.bfloat16 else None
+        self._prune24_k64_ks = torch.empty(max_rows, **i32) if self.dtype == torch.bfloat16 else None
         self._flag = torch.zeros(1, **i32)
         self._estimate = torch.zeros(1, dtype=torch.float32, device=dev)
         self._health = torch.zeros(HEALTH_WORDS, dtype=torch.int64, device=dev)
@@ -419,9 +436,13 @@ class Selector:
                 scan_ks, prune_ks = self._scan_ks[:num_q], self._prune_ks[:num_q]
                 three_way = planner.three_way_eligible(q, seq_len_kv)
                 prune24_ks = self._prune24_ks[:num_q] if three_way else None
+                use_k64 = three_way and planner.k64_eligible(q, seq_len_kv)
+                p16_k64_ks = self._prune16_k64_ks[:num_q] if use_k64 else None
+                p24_k64_ks = self._prune24_k64_ks[:num_q] if use_k64 else None
                 plan = planner.adaptive_estimate(
                     q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket,
                     self._flag, scan_ks, prune_ks, self._estimate, prune24_ks, use_eff_window=True,
+                    prune16_k64_ks=p16_k64_ks, prune24_k64_ks=p24_k64_ks,
                 )
                 estimate = self._estimate
                 launch.scan(q, kv, kv_scales, weights, scan_ks, ke, *gate)
@@ -432,10 +453,24 @@ class Selector:
                     q24, w24, _, _, _ = plan.operands(PRUNE_COLS_24)
                     launch.prune_mask(q24, kv, kv_scales, knsc, w24, allowance, prune24_ks, ke,
                                       origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=2)
+                    if use_k64:
+                        q16k, w16k, _, l_tail, kv_k64, _, tail_norm = plan.operands_k64(16)
+                        launch.prune_mask(q16k, kv_k64, None, knsc, w16k, allowance, p16_k64_ks, ke,
+                                          origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=3,
+                                          tail_norm=tail_norm, l_tail=l_tail)
+                        q24k, w24k, _, _, _, _, _ = plan.operands_k64(PRUNE_COLS_24)
+                        launch.prune_mask(q24k, kv_k64, None, knsc, w24k, allowance, p24_k64_ks, ke,
+                                          origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=4,
+                                          tail_norm=tail_norm, l_tail=l_tail)
                     launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, prune_ks, ke, *gate,
                                         flag=self._flag, expected_flag=1, block_q=16)
                     launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, prune24_ks, ke, *gate,
                                         flag=self._flag, expected_flag=2, block_q=8)
+                    if use_k64:
+                        launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, p16_k64_ks, ke, *gate,
+                                            flag=self._flag, expected_flag=3, block_q=16)
+                        launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, p24_k64_ks, ke, *gate,
+                                            flag=self._flag, expected_flag=4, block_q=8)
                 else:
                     launch.prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, prune_ks, ke, *gate,
                                       flag=self._flag, expected_flag=1)

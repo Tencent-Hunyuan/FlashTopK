@@ -12,17 +12,18 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 NUM_HEADS = 32
 HEAD_DIM = 128
+HEAD_DIM_K64 = 64
 NEXT_N = 8  # query rows of a scan tile
 BLOCK_KV = 128  # keys of a KV block: KV splits and the pruning mask are counted in these
-PRUNE_BLOCK_Q = 16  # query rows of a row-split pruning tile (SM90, SM100 16-col & FP8 24-col)
+PRUNE_BLOCK_Q = 16  # query rows of a row-split pruning tile (SM90, SM100 16-col, FP8 24-col & BF16 K=64 24-col)
 PRUNE_COLS = 16  # default columns of the pruning operand
-PRUNE_COLS_24 = 24  # tighter 24-column pruning operand (SM100: 22 retained + 2 agg; 16-row FP8, 8-row BF16)
+PRUNE_COLS_24 = 24  # tighter 24-column pruning operand (SM100: 22 retained + 2 agg/lin; 16-row FP8/K=64, 8-row BF16 K=128)
 REFINE_BLOCK_Q = 8  # query rows of a refine tile
 
 
-def prune_block_q(cols: int = PRUNE_COLS, bf16: bool = False) -> int:
-    """Query rows per SM100 pruning tile (8 for BF16 24-col key-split, 16 for row-split modes)."""
-    return REFINE_BLOCK_Q if (cols == PRUNE_COLS_24 and bf16) else PRUNE_BLOCK_Q
+def prune_block_q(cols: int = PRUNE_COLS, bf16: bool = False, head_dim: int = HEAD_DIM) -> int:
+    """Query rows per SM100 pruning tile (8 for BF16 K=128 24-col key-split, 16 for all row-split modes)."""
+    return REFINE_BLOCK_Q if (cols == PRUNE_COLS_24 and bf16 and head_dim == HEAD_DIM) else PRUNE_BLOCK_Q
 
 
 @dsl_user_op

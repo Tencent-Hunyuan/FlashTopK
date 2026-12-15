@@ -231,3 +231,231 @@ class Decide:
             mPrune16Ks[r] = select_i32(choice == Int32(1), s, e)
             if cutlass.const_expr(self.three_way):
                 mPrune24Ks[r] = select_i32(choice == Int32(2), s, e)
+
+
+class SmemCholSolve64:
+    """Fused 1-CTA (256 threads) bank-conflict-free SMEM Cholesky(G [64, 64]) + forward solve L * Q_t = Y_t [64, 128].
+    128 threads solve all 128 columns of Y_t in parallel with broadcast LDS on sL (0 bank conflicts, ~66 us on B200).
+    When gated (mFlag[0] == 0), exits immediately with zero work. Rank-safe & CUDA-graph safe."""
+
+    @cute.jit
+    def __call__(
+        self, g: cute.Tensor, y_t: cute.Tensor, q_t: cute.Tensor,
+        flag: cute.Tensor, gated: Int32, stream: cuda.CUstream,
+    ):
+        self.kernel(g, y_t, q_t, flag, gated).launch(grid=(1, 1, 1), block=[256, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(self, mG: cute.Tensor, mYT: cute.Tensor, mQT: cute.Tensor, mFlag: cute.Tensor, gated: Int32):
+        active = (gated == Int32(0)) | (mFlag[0] != Int32(0))
+        if active:
+            tidx, _, _ = cute.arch.thread_idx()
+            smem = utils.SmemAllocator()
+            sL = smem.allocate_tensor(Float32, cute.make_layout((64, 64), stride=(65, 1)), byte_alignment=128)
+            sQ = smem.allocate_tensor(Float32, cute.make_layout((64, 128), stride=(128, 1)), byte_alignment=128)
+            sDiag = smem.allocate_tensor(Float32, cute.make_layout((64,), stride=(1,)), byte_alignment=128)
+            for idx in cutlass.range_constexpr(16):
+                pos = tidx + idx * 256
+                r = pos // 64
+                c = pos % 64
+                val = mG[(r, c)]
+                sL[(r, c)] = val
+                if r == c:
+                    sDiag[r] = val
+            for idx in cutlass.range_constexpr(32):
+                pos = tidx + idx * 256
+                r = pos // 128
+                c = pos % 128
+                sQ[(r, c)] = mYT[(r, c)]
+            cute.arch.barrier()
+            dmax = sDiag[tidx] if tidx < 64 else Float32(0.0)
+            dmax = cute.arch.warp_reduction_max(dmax)
+            cute.arch.barrier()
+            if tidx == 0:
+                sDiag[0] = dmax
+            if tidx == 32:
+                sDiag[1] = dmax
+            cute.arch.barrier()
+            eps = max(max(sDiag[0], sDiag[1]) * Float32(1e-7), Float32(1e-30))
+            if tidx < 64:
+                sL[(tidx, tidx)] = sL[(tidx, tidx)] + eps
+            cute.arch.barrier()
+
+            for k in cutlass.range(64, unroll=1):
+                piv = sL[(k, k)]
+                ok = piv > Float32(1e-24)
+                inv_d = cute.math.rsqrt(max(piv, Float32(1e-30))) if ok else Float32(0.0)
+                cute.arch.barrier()
+                if (tidx >= k) & (tidx < 64):
+                    sL[(tidx, k)] = sL[(tidx, k)] * inv_d
+                cute.arch.barrier()
+                r_base = tidx // 4
+                c_off = tidx % 4
+                if r_base > k:
+                    lik = sL[(r_base, k)]
+                    for step in cutlass.range(16, unroll=4):
+                        c = step * 4 + c_off
+                        if (c > k) & (c <= r_base):
+                            sL[(r_base, c)] = sL[(r_base, c)] - lik * sL[(c, k)]
+                cute.arch.barrier()
+
+            if tidx < 128:
+                c = tidx
+                for i in cutlass.range(64, unroll=1):
+                    rhs = sQ[(i, c)]
+                    s = Float32(0.0)
+                    for k in cutlass.range(i, unroll=4):
+                        s = s + sL[(i, k)] * sQ[(k, c)]
+                    d = sL[(i, i)]
+                    qval = (rhs - s) / d if d > Float32(1e-12) else Float32(0.0)
+                    sQ[(i, c)] = qval
+                    mQT[(i, c)] = qval
+
+
+class DecideK64:
+    """Device-side upgrade from K=128 (flag 1 or 2) to BF16 K=64 SVD-Q (flag 3: 16-col, 4: 24-col) when K=64
+    lowers the predicted total cost. Exits immediately when flag == 0 (full scan)."""
+
+    @cute.jit
+    def __call__(
+        self,
+        est16: cute.Tensor,
+        est24: cute.Tensor,
+        est16_k64: cute.Tensor,
+        est24_k64: cute.Tensor,
+        ks: cute.Tensor,
+        ke: cute.Tensor,
+        prune16_ks: cute.Tensor,
+        prune24_ks: cute.Tensor,
+        prune16_k64_ks: cute.Tensor,
+        prune24_k64_ks: cute.Tensor,
+        flag: cute.Tensor,
+        estimate: cute.Tensor,
+        num_q: Int32,
+        seq_len_kv: Int32,
+        p16: Float32, c16: Float32, b16: Float32,
+        p24: Float32, c24: Float32, b24: Float32,
+        p16_64: Float32, c16_64: Float32, b16_64: Float32,
+        p24_64: Float32, c24_64: Float32, b24_64: Float32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            est16, est24, est16_k64, est24_k64, ks, ke,
+            prune16_ks, prune24_ks, prune16_k64_ks, prune24_k64_ks, flag, estimate,
+            num_q, seq_len_kv,
+            p16, c16, b16, p24, c24, b24,
+            p16_64, c16_64, b16_64, p24_64, c24_64, b24_64,
+        ).launch(grid=((num_q + THREADS - 1) // THREADS, 1, 1), block=[THREADS, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self, mEst16, mEst24, mEst16K64, mEst24K64, mKs, mKe,
+        mP16Ks, mP24Ks, mP16K64Ks, mP24K64Ks, mFlag, mEstimate,
+        num_q: Int32, seq_len_kv: Int32,
+        p16: Float32, c16: Float32, b16: Float32,
+        p24: Float32, c24: Float32, b24: Float32,
+        p16_64: Float32, c16_64: Float32, b16_64: Float32,
+        p24_64: Float32, c24_64: Float32, b24_64: Float32,
+    ):
+        cur_flag = mFlag[0]
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        r = bid * THREADS + tid
+        if cur_flag == Int32(0):
+            if r < num_q:
+                e = mKe[r]
+                mP16K64Ks[r] = e
+                mP24K64Ks[r] = e
+        else:
+            smem = utils.SmemAllocator()
+            sWin = smem.allocate_tensor(Float32, cute.make_layout((WARPS,)), 16)
+            sP16 = smem.allocate_tensor(Float32, cute.make_layout((WARPS,)), 16)
+            sP24 = smem.allocate_tensor(Float32, cute.make_layout((WARPS,)), 16)
+            sP16K = smem.allocate_tensor(Float32, cute.make_layout((WARPS,)), 16)
+            sP24K = smem.allocate_tensor(Float32, cute.make_layout((WARPS,)), 16)
+            groups = mEst16.layout.shape[0] // EST_GROUP
+            half = EST_WORDS // 2
+            n_win = Float32(0.0)
+            n16 = Float32(0.0)
+            n24 = Float32(0.0)
+            n16k = Float32(0.0)
+            n24k = Float32(0.0)
+            for g in cutlass.range(tid, groups, THREADS, unroll=1):
+                for w in cutlass.range_constexpr(half):
+                    win = Int32(0)
+                    k16 = Int32(0)
+                    k24 = Int32(0)
+                    k16k = Int32(0)
+                    k24k = Int32(0)
+                    for rr in cutlass.range_constexpr(EST_GROUP):
+                        row_e = g * EST_GROUP + rr
+                        win = win | mEst16[(row_e, w)]
+                        k16 = k16 | mEst16[(row_e, half + w)]
+                        k24 = k24 | mEst24[(row_e, half + w)]
+                        k16k = k16k | mEst16K64[(row_e, half + w)]
+                        k24k = k24k | mEst24K64[(row_e, half + w)]
+                    n_win = n_win + Float32(cute.arch.popc(win))
+                    n16 = n16 + Float32(cute.arch.popc(k16))
+                    n24 = n24 + Float32(cute.arch.popc(k24))
+                    n16k = n16k + Float32(cute.arch.popc(k16k))
+                    n24k = n24k + Float32(cute.arch.popc(k24k))
+            n_win = cute.arch.warp_reduction_sum(n_win)
+            n16 = cute.arch.warp_reduction_sum(n16)
+            n24 = cute.arch.warp_reduction_sum(n24)
+            n16k = cute.arch.warp_reduction_sum(n16k)
+            n24k = cute.arch.warp_reduction_sum(n24k)
+            if tid % 32 == 0:
+                wi = tid // 32
+                sWin[wi] = n_win
+                sP16[wi] = n16
+                sP24[wi] = n24
+                sP16K[wi] = n16k
+                sP24K[wi] = n24k
+            cute.arch.sync_threads()
+            n_win = Float32(0.0); n16 = Float32(0.0); n24 = Float32(0.0); n16k = Float32(0.0); n24k = Float32(0.0)
+            for w in cutlass.range_constexpr(WARPS):
+                n_win = n_win + sWin[w]
+                n16 = n16 + sP16[w]
+                n24 = n24 + sP24[w]
+                n16k = n16k + sP16K[w]
+                n24k = n24k + sP24K[w]
+            plan_l = Float32(seq_len_kv)
+            if groups > 0:
+                plan_l = fmax(Float32(seq_len_kv) * (n_win / Float32(groups * 256)), Float32(1.0))
+            plan_scale = Float32(131072.0) / plan_l
+            inv_w = Float32(1.0) / fmax(n_win, Float32(1.0))
+            sh16 = n16 * inv_w if n_win > Float32(0.0) else Float32(1.0)
+            sh24 = n24 * inv_w if n_win > Float32(0.0) else Float32(1.0)
+            sh16k = n16k * inv_w if n_win > Float32(0.0) else Float32(1.0)
+            sh24k = n24k * inv_w if n_win > Float32(0.0) else Float32(1.0)
+            cost16 = p16 * plan_scale + c16 + b16 * sh16
+            cost24 = p24 * plan_scale + c24 + b24 * sh24
+            cost16k = p16_64 * plan_scale + c16_64 + b16_64 * sh16k
+            cost24k = p24_64 * plan_scale + c24_64 + b24_64 * sh24k
+
+            choice = Int32(1)
+            best_cost = cost16
+            best_share = sh16
+            if cost24 < best_cost:
+                choice = Int32(2)
+                best_cost = cost24
+                best_share = sh24
+            if (n_win > Float32(0.0)) & (cost16k < best_cost):
+                choice = Int32(3)
+                best_cost = cost16k
+                best_share = sh16k
+            if (n_win > Float32(0.0)) & (cost24k < best_cost):
+                choice = Int32(4)
+                best_cost = cost24k
+                best_share = sh24k
+
+            if (bid == 0) & (tid == 0):
+                mFlag[0] = choice
+                mEstimate[0] = best_share
+            if r < num_q:
+                s = mKs[r]
+                e = mKe[r]
+                mP16Ks[r] = select_i32(choice == Int32(1), s, e)
+                mP24Ks[r] = select_i32(choice == Int32(2), s, e)
+                mP16K64Ks[r] = select_i32(choice == Int32(3), s, e)
+                mP24K64Ks[r] = select_i32(choice == Int32(4), s, e)

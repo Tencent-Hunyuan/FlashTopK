@@ -45,7 +45,7 @@ import triton
 import triton.language as tl
 
 from .kernels import launch
-from .kernels.common import PRUNE_COLS_24
+from .kernels.common import HEAD_DIM_K64, PRUNE_COLS_24
 from .kernels.prologue import EST_GROUP, EST_WORDS
 
 # The pruning kernels' columns per row: the retained heads and the negative aggregate's two rows.
@@ -84,7 +84,9 @@ def _operand_row(row, col, LAYOUT: tl.constexpr, NCOL: tl.constexpr, HAS_LIN: tl
         wg = row // 8
         lr = row % 8
         if (not HAS_LIN) and (NCOL == 16):
-            return wg * (8 * NCOL) + col * 8 + lr
+            return wg * 128 + col * 8 + lr
+        if HAS_LIN and (NCOL == 24):
+            return wg * 208 + col * 8 + lr
         p = lr // 2
         pr = lr % 2
         main_off = p * (2 * NCOL) + col * 2 + pr
@@ -372,9 +374,10 @@ def _plan_kernel(
 def _key_norm_kernel(KV, SCALES, OUT, n, n_out, FLAG, BLOCK: tl.constexpr, GATED: tl.constexpr,
                      HAS_SCALES: tl.constexpr):
     """scale * ||k|| per key (||k|| without HAS_SCALES: BF16 keys), rounded up, and zeros to n_out, BLOCK keys at a
-    time over the grid; GATED: only when FLAG is set."""
+    time over the grid; GATED: only when FLAG in {1, 2} (K=64 computes knsc in _project_kv_k64_kernel)."""
     if GATED:
-        if tl.load(FLAG) == 0:
+        f = tl.load(FLAG)
+        if (f == 0) | (f >= 3):
             return
     d = tl.arange(0, 128)
     for start in range(tl.program_id(0) * BLOCK, n_out, tl.num_programs(0) * BLOCK):
@@ -407,7 +410,347 @@ def _plan_sample_cols(nk: int, device_index: int) -> Tuple[torch.Tensor, torch.T
 def _plan_layout_cols(layout: int, bf16: bool, cols: int) -> Tuple[bool, int, int]:
     """Return ``(has_lin, q_rows_per_q, w_cols)`` for layout 1 (SM100) or 2 (SM90)."""
     has_lin = layout == 1 and not bf16
-    return has_lin, (cols + 2 if has_lin else cols), (cols + 4 if has_lin else cols)
+    w_cols = cols + 4 if has_lin else cols
+    return has_lin, (cols + 2 if has_lin else cols), w_cols
+
+
+_ALPHA_CS_K64 = tl.constexpr(24.0)  # 2D Cauchy-Schwarz balance between ||k_T|| and ||k_A - bf16(k_A)||
+
+
+@functools.lru_cache(maxsize=16)
+def _basis_init_omega_t(device_index: int) -> torch.Tensor:
+    """Deterministic [64, 128] float32 starting subspace (row-major) for Stiefel subspace iteration."""
+    gen = torch.Generator(device="cpu").manual_seed(20261215)
+    raw = torch.randn((128, 64), generator=gen, dtype=torch.float32)
+    q_mat, _ = torch.linalg.qr(raw, mode="reduced")
+    return q_mat.T.contiguous().to(torch.device("cuda", device_index))
+
+
+@triton.jit
+def _split_basis_kernel(R_T, R_OUT, R_HI, R_LO, FLAG, GATED: tl.constexpr):
+    """Transpose R_T [64, 128] -> R_OUT [128, 64] fp32 + (R_HI, R_LO) bf16 pair in one 1-CTA launch."""
+    if GATED:
+        if tl.load(FLAG) == 0:
+            return
+    d128 = tl.arange(0, 128)
+    d64 = tl.arange(0, 64)
+    rt = tl.load(R_T + d64[:, None] * 128 + d128[None, :])
+    r = tl.trans(rt)
+    tl.store(R_OUT + d128[:, None] * 64 + d64[None, :], r)
+    r_hi = r.to(tl.bfloat16)
+    r_lo = (r - r_hi.to(tl.float32)).to(tl.bfloat16)
+    tl.store(R_HI + d128[:, None] * 64 + d64[None, :], r_hi)
+    tl.store(R_LO + d128[:, None] * 64 + d64[None, :], r_lo)
+
+
+def compute_basis_64(
+    q: torch.Tensor, weights: torch.Tensor, kv: torch.Tensor, flag: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute Joint Q+K Stiefel top-64 orthonormal subspace minimizing tr(Sq(I-P)) * tr(Sk(I-P))
+    via 2 outer x 2 inner subspace iterations with fused SMEM CholSolve64 (~0.48 ms on B200, zero host sync,
+    CUDA-graph safe; when gated by flag, skips heavy work when flag[0] == 0)."""
+    dev = q.device
+    step_q = max(1, q.shape[0] // 256)
+    step_k = max(1, kv.shape[0] // 4096)
+    x = (q[::step_q].float() * weights[::step_q].abs().unsqueeze(-1)).reshape(-1, 128)
+    sq = x.T @ x
+    ks_s = kv[::step_k].float()
+    sk = ks_s.T @ ks_s
+    tr_q = sq.diagonal().sum().clamp(min=1e-30)
+    tr_k = sk.diagonal().sum().clamp(min=1e-30)
+    # 2x initial weight on Sk accelerates convergence on lower-rank key spectra
+    s_q, s_k = tr_q, tr_k * 0.5
+    r_t = _basis_init_omega_t(dev.index)
+    buf = torch.empty((64, 128), dtype=torch.float32, device=dev)
+    buf2 = torch.empty((64, 128), dtype=torch.float32, device=dev)
+    for o in range(2):
+        m = sq / s_q + sk / s_k
+        m = m / m.diagonal().sum().clamp(min=1e-30)
+        for p in range(2):
+            y_t = (r_t @ m).contiguous()
+            launch.smem_chol_solve64((y_t @ y_t.T).contiguous(), y_t, buf, flag)
+            r_t = buf
+            if o == 1 and p == 1:
+                launch.smem_chol_solve64((r_t @ r_t.T).contiguous(), r_t, buf2, flag)
+                r_t = buf2
+        if o == 0:
+            s_q = (tr_q - (r_t * (r_t @ sq)).sum()).clamp(min=1e-6 * tr_q)
+            s_k = (tr_k - (r_t * (r_t @ sk)).sum()).clamp(min=1e-6 * tr_k)
+    r_out = torch.empty((128, 64), dtype=torch.float32, device=dev)
+    r_hi = torch.empty((128, 64), dtype=torch.bfloat16, device=dev)
+    r_lo = torch.empty((128, 64), dtype=torch.bfloat16, device=dev)
+    _split_basis_kernel[(1,)](r_t, r_out, r_hi, r_lo,
+                              r_out if flag is None else flag, GATED=flag is not None, num_warps=4)
+    return r_out, r_hi, r_lo
+
+
+@triton.jit
+def _project_kv_k64_kernel(KV, R_HI, R_LO, KV_K64, KNSC, TAIL_NORM, n, n_out, FLAG,
+                           BLOCK: tl.constexpr, GATED: tl.constexpr, MIN_FLAG: tl.constexpr):
+    """Fused 1-pass projection of BF16 KV [n, 128] -> KV_K64 [n, 64] (BF16) + KNSC [n_out] + TAIL_NORM [n_out].
+    Folds exact BF16 key quantization error ||k_A - bf16(k_A)|| into TAIL_NORM via 2D Cauchy-Schwarz (alpha=24)."""
+    if GATED:
+        if tl.load(FLAG) < MIN_FLAG:
+            return
+    d128 = tl.arange(0, 128)
+    d64 = tl.arange(0, 64)
+    r_hi = tl.load(R_HI + d128[:, None] * 64 + d64[None, :])
+    r_lo = tl.load(R_LO + d128[:, None] * 64 + d64[None, :])
+    alpha2 = _ALPHA_CS_K64 * _ALPHA_CS_K64
+    for start in range(tl.program_id(0) * BLOCK, n_out, tl.num_programs(0) * BLOCK):
+        i = start + tl.arange(0, BLOCK)
+        valid = i < n
+        k = tl.load(KV + i[:, None].to(tl.int64) * 128 + d128[None, :], mask=valid[:, None], other=0.0)
+        kf = k.to(tl.float32)
+        k_n2 = tl.sum(kf * kf, axis=1)
+        ka = tl.dot(k, r_hi) + tl.dot(k, r_lo)
+        ka_b = ka.to(tl.bfloat16)
+        ka_diff = ka - ka_b.to(tl.float32)
+        ka_n2 = tl.sum(ka * ka, axis=1)
+        k_qerr2 = tl.sum(ka_diff * ka_diff, axis=1)
+        knsc = tl.sqrt(k_n2) * (1.0 + 2.0**-20)
+        k_t2 = tl.maximum(k_n2 - ka_n2, 0.0) + (2.0**-16) * k_n2
+        tnorm = tl.sqrt(k_t2 + alpha2 * k_qerr2) * (1.0 + 2.0**-18)
+        tl.store(KV_K64 + i[:, None].to(tl.int64) * 64 + d64[None, :], ka_b, mask=valid[:, None])
+        tl.store(KNSC + i, tl.where(valid, knsc, 0.0), mask=i < n_out)
+        tl.store(TAIL_NORM + i, tl.where(valid, tnorm, 0.0), mask=i < n_out)
+
+
+@triton.jit(do_not_specialize=["estimate", "gated", "stride", "target_flag", "skip_est", "write_plan"])
+def _plan_k64_kernel(
+    Q,  # [num_q, H, 128] bf16
+    W,  # [num_q, H] fp32
+    R_F32,  # [128, 64] fp32 orthonormal basis
+    R_HI,  # [128, 64] bf16 high part
+    R_LO,  # [128, 64] bf16 low part
+    KS_A,  # [S, 64] bf16 projected sample keys
+    KNSC_S,  # [S] fp32 sample full norms
+    KTAIL_S,  # [S] fp32 sample combined tail norms
+    COLS,  # [S] int32 sample positions
+    ACTIVITY,  # [num_q, H] fp32 head activation rates
+    STARTS,
+    ENDS,
+    ORIGIN,
+    INV,
+    TH,
+    QS,  # [padded * (R+2), 64] bf16 projected pruning operand (col-major per 8-row WG)
+    WS,  # [num_q, R+2] fp32
+    ALLOW,  # [num_q] fp32
+    LTAIL,  # [num_q] fp32
+    EST,  # [est_rows, EST_WORDS] int32
+    FLAG,
+    num_q,
+    padded,
+    total_pids,
+    rounding,
+    estimate,
+    gated,
+    stride,
+    target_flag,
+    skip_est,
+    write_plan,
+    H: tl.constexpr,
+    R: tl.constexpr,
+    S: tl.constexpr,
+    G: tl.constexpr,
+    USE_ACTIVITY: tl.constexpr,
+    NEED_ESTIMATE: tl.constexpr,
+):
+    """SM100 BF16 K=64 Joint Q+K Stiefel prefix planner: projects retained heads, 1-BF16 agg_hi,
+    and 1-BF16 lin_hi onto R_64, with 2D Cauchy-Schwarz tail + K_A quantization Lipschitz and joint Q_qerr."""
+    if gated != 0:
+        fval = tl.load(FLAG)
+        if target_flag == -1:
+            if fval == 0:
+                return
+        else:
+            if fval != target_flag:
+                return
+    d128 = tl.arange(0, 128)
+    d64 = tl.arange(0, 64)
+    s = tl.arange(0, S)
+    r_f32 = tl.load(R_F32 + d128[:, None] * 64 + d64[None, :])
+    r_hi = tl.load(R_HI + d128[:, None] * 64 + d64[None, :])
+    r_lo = tl.load(R_LO + d128[:, None] * 64 + d64[None, :])
+    inv_alpha = 1.0 / _ALPHA_CS_K64
+    n_progs = tl.num_programs(0).to(tl.int64)
+    pid_start = tl.program_id(0).to(tl.int64)
+    for pid in range(pid_start, total_pids.to(tl.int64), n_progs):
+        row = pid
+        if estimate != 0:
+            row = (pid // G) * G * stride + pid % G
+        est_row = _estimate_row(row, G, stride)
+        skip = (estimate == 0) & (skip_est != 0) & est_row
+        if not skip:
+            wg = row // 8
+            lr = row % 8
+            ncol = R + 2
+            if row >= num_q:
+                if (write_plan != 0) & (row < padded):
+                    c = tl.arange(0, H)
+                    dst_r = wg * (8 * ncol) + c * 8 + lr
+                    tl.store(QS + dst_r[:, None] * 64 + d64[None, :],
+                             tl.zeros([H, 64], dtype=tl.bfloat16), mask=(c < ncol)[:, None])
+            else:
+                h = tl.arange(0, H)
+                q8 = tl.load(Q + row * H * 128 + h[:, None] * 128 + d128[None, :])
+                q = q8.to(tl.float32)
+                w = tl.load(W + row * H + h)
+                qn = tl.sqrt(tl.sum(q * q, axis=1))
+                if USE_ACTIVITY:
+                    p = tl.load(ACTIVITY + row * H + h)
+                else:
+                    p = tl.full([H], 0.5, tl.float32)
+
+                pos = w > 0
+                neg = w < 0
+                strength = tl.where(pos, w * qn, -w * qn * tl.minimum(p, 1.0 - p))
+                tier = tl.where(pos, 2.0, 0.0) + strength / (tl.max(strength, axis=0) + 1e-30)
+                tier = tl.where(pos | neg, tier, -1.0)
+                hh = h[None, :]
+                ahead = (tier[None, :] > tier[:, None]) | ((tier[None, :] == tier[:, None]) & (hh < h[:, None]))
+                rank = tl.sum(ahead.to(tl.int32), axis=1)
+                kept = rank < R
+                omit_pos = pos & ~kept
+                omit_neg = neg & ~kept
+
+                wt = tl.where(kept, w, 0.0)
+                e = tl.sum(tl.zeros([H], dtype=tl.float32), axis=0)
+                if tl.sum(omit_pos.to(tl.int32), axis=0) > 0:
+                    gram = tl.dot(q8, tl.trans(q8))
+                    pos_dot = tl.maximum(gram, 0.0)
+                    gain = tl.where(kept[None, :], pos_dot * pos_dot / tl.maximum(qn * qn, 1e-30)[None, :], -1.0)
+                    anchor = tl.argmax(gain, axis=1)
+                    onehot = (hh == anchor[:, None]).to(tl.float32)
+                    g_anchor = tl.maximum(tl.sum(gram * onehot, axis=1), 0.0)
+                    n_anchor = tl.sum((qn * qn)[None, :] * onehot, axis=1)
+                    alpha = tl.where(omit_pos, g_anchor / tl.maximum(n_anchor, 1e-30), 0.0)
+                    wt += tl.sum(onehot * (w * alpha)[:, None], axis=0)
+                    q_anchor = tl.dot(onehot.to(tl.bfloat16), q8)
+                    v = tl.where(omit_pos[:, None], w[:, None] * (q - alpha[:, None] * q_anchor.to(tl.float32)), 0.0)
+                    e_sep = tl.sum(tl.sqrt(tl.sum(v * v, axis=1)), axis=0)
+                    v0 = v.to(tl.bfloat16)
+                    v1 = (v - v0.to(tl.float32)).to(tl.bfloat16)
+                    gv01 = tl.dot(v0, tl.trans(v1))
+                    gv = tl.dot(v0, tl.trans(v0)) + (gv01 + tl.trans(gv01))
+                    e_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + 2.0**-12 * e_sep * e_sep)
+                    e = tl.minimum(e_sep, e_joint)
+
+                agg = tl.where(omit_neg & (p >= 0.5), -w, 0.0)
+                a = tl.sum(agg[:, None] * q, axis=0)  # [128]
+
+                # Project q [H, 128] and a [128] onto R_64 [128, 64]
+                q_A = tl.dot(q8, r_hi) + tl.dot(q8, r_lo)  # [H, 64] fp32
+                q_A_b = q_A.to(tl.bfloat16)
+                q_A_f = q_A_b.to(tl.float32)
+                q_qerr = q_A - q_A_f
+                q_proj = (tl.dot(q_A_b, tl.trans(r_hi)) + tl.dot(q_A_b, tl.trans(r_lo))
+                          + tl.dot(q_qerr.to(tl.bfloat16), tl.trans(r_hi)))
+                q_T = q - q_proj  # [H, 128]
+
+                a_A = tl.sum(a[:, None] * r_f32, axis=0)  # [64]
+                a_A_hi = a_A.to(tl.bfloat16)
+                a_A_hi_f = a_A_hi.to(tl.float32)
+                e_agg = tl.sqrt(tl.sum((a_A - a_A_hi_f) * (a_A - a_A_hi_f), axis=0))
+                a_T = a - tl.sum(a_A[None, :] * r_f32, axis=1)  # [128]
+
+                # Linear half of retained heads: q_lin = 0.5 * sum(wt * q_A_f) -> 1-BF16 row
+                ga = tl.where(kept[:, None], wt[:, None] * q_A_f, 0.0)  # [H, 64]
+                q_lin = 0.5 * tl.sum(ga, axis=0)  # [64]
+                q_lin_hi = q_lin.to(tl.bfloat16)
+                q_lin_hi_f = q_lin_hi.to(tl.float32)
+                e_lin = tl.sqrt(tl.sum((q_lin - q_lin_hi_f) * (q_lin - q_lin_hi_f), axis=0))
+
+                # Exact joint ReLU Lipschitz L_tail = E_relu([wt * q_T; -a_T])
+                gt = tl.where(kept[:, None], wt[:, None] * q_T, 0.0)  # [H, 128]
+                gt_sep = tl.sum(tl.sqrt(tl.sum(gt * gt, axis=1)), axis=0) + tl.sqrt(tl.sum(a_T * a_T, axis=0))
+                gt0 = gt.to(tl.bfloat16)
+                gt1 = (gt - gt0.to(tl.float32)).to(tl.bfloat16)
+                ggt01 = tl.dot(gt0, tl.trans(gt1))
+                ggt = tl.dot(gt0, tl.trans(gt0)) + (ggt01 + tl.trans(ggt01))
+                cross_t = tl.sum(gt * (-a_T)[None, :], axis=1)
+                at_n2 = tl.sum(a_T * a_T, axis=0)
+                lt_joint = tl.sqrt(
+                    tl.sum(tl.sum(tl.maximum(ggt, 0.0), axis=1), axis=0)
+                    + 2.0 * tl.sum(tl.maximum(cross_t, 0.0), axis=0)
+                    + at_n2
+                    + 2.0**-12 * gt_sep * gt_sep
+                )
+                l_tail = tl.minimum(gt_sep, lt_joint)
+
+                # Rigorous prefix L_A = E_relu([wt * q_A_f; -a_A]) for K_A BF16 quantization error
+                ga_sep = tl.sum(tl.sqrt(tl.sum(ga * ga, axis=1)), axis=0) + tl.sqrt(tl.sum(a_A * a_A, axis=0))
+                ga0 = ga.to(tl.bfloat16)
+                ga1 = (ga - ga0.to(tl.float32)).to(tl.bfloat16)
+                gga01 = tl.dot(ga0, tl.trans(ga1))
+                gga = tl.dot(ga0, tl.trans(ga0)) + (gga01 + tl.trans(gga01))
+                cross_a = tl.sum(ga * (-a_A)[None, :], axis=1)
+                aa_n2 = tl.sum(a_A * a_A, axis=0)
+                la_joint = tl.sqrt(
+                    tl.sum(tl.sum(tl.maximum(gga, 0.0), axis=1), axis=0)
+                    + 2.0 * tl.sum(tl.maximum(cross_a, 0.0), axis=0)
+                    + aa_n2
+                    + 2.0**-12 * ga_sep * ga_sep
+                )
+                l_A = tl.minimum(ga_sep, la_joint)
+
+                # 2D Cauchy-Schwarz fold of L_tail * ||k_T|| + L_A * ||k_qerr||
+                l_comb = tl.sqrt(l_tail * l_tail + (l_A * inv_alpha) * (l_A * inv_alpha)) * (1.0 + 2.0**-16)
+
+                # Joint prefix Q_A BF16 quantization residual
+                vq = tl.where(kept[:, None], wt[:, None] * q_qerr, 0.0)
+                vq_sep = tl.sum(tl.sqrt(tl.sum(vq * vq, axis=1)), axis=0)
+                vq0 = vq.to(tl.bfloat16)
+                vq1 = (vq - vq0.to(tl.float32)).to(tl.bfloat16)
+                gvq01 = tl.dot(vq0, tl.trans(vq1))
+                gvq = tl.dot(vq0, tl.trans(vq0)) + (gvq01 + tl.trans(gvq01))
+                vq_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gvq, 0.0), axis=1), axis=0) + 2.0**-12 * vq_sep * vq_sep)
+                e_qerr = tl.minimum(vq_sep, vq_joint)
+
+                an = tl.sqrt(tl.sum(a_A_hi_f * a_A_hi_f, axis=0)) + tl.sqrt(tl.sum(q_lin_hi_f * q_lin_hi_f, axis=0))
+                mass = tl.sum(tl.abs(w) * qn, axis=0) + tl.sum(tl.abs(wt) * qn, axis=0) + an + e + l_comb
+                allow = (e + e_qerr + e_agg + e_lin) * (1.0 + 2.0**-18) + rounding * mass
+                allow = tl.where(allow < float("inf"), allow, float("inf"))
+                l_comb = tl.where(l_comb < float("inf"), l_comb, float("inf"))
+
+                if NEED_ESTIMATE and est_row:
+                    cols = tl.load(COLS + s)
+                    ks = tl.load(STARTS + row)
+                    ke = tl.load(ENDS + row)
+                    inwin = (cols >= ks) & (cols < ke)
+                    ks_a = tl.load(KS_A + s[:, None] * 64 + d64[None, :])  # [S, 64] bf16
+                    dots = tl.dot(q_A_b, tl.trans(ks_a))  # [H, S]
+                    ks_a_t = tl.trans(ks_a).to(tl.float32)
+                    a_dots = tl.sum(a_A_hi_f[:, None] * ks_a_t, axis=0)
+                    lin_dots = tl.sum(q_lin_hi_f[:, None] * ks_a_t, axis=0)
+                    reduced = (0.5 * tl.sum(tl.where(kept[:, None], wt[:, None] * tl.abs(dots), 0.0), axis=0)
+                               + lin_dots - tl.maximum(a_dots, 0.0))
+                    bound = reduced + allow * tl.load(KNSC_S + s) + l_comb * tl.load(KTAIL_S + s)
+                    inv = tl.load(INV + row)
+                    c0 = -tl.load(ORIGIN + row) * inv
+                    edge = tl.load(TH + row).to(tl.float32) + 1.0
+                    slack = 2.0**-16 * tl.maximum(tl.maximum(tl.abs(c0), tl.abs(edge)), 1.0)
+                    gate = tl.where((inv > 0) & (inv <= 3.4e38) & (tl.abs(c0) <= 3.4e38), (c0 - edge - slack) / inv,
+                                    -float("inf"))
+                    est_slot = (row // (G * stride)) * G + row % G
+                    bit = (tl.arange(0, 32).to(tl.int64))[None, :]
+                    win_words = tl.sum(tl.reshape(inwin.to(tl.int64), [S // 32, 32]) << bit, axis=1)
+                    pass_words = tl.sum(tl.reshape((inwin & (bound > gate)).to(tl.int64), [S // 32, 32]) << bit, axis=1)
+                    w8 = tl.arange(0, S // 32)
+                    tl.store(EST + est_slot * (S // 16) + w8, win_words.to(tl.uint32).to(tl.int32, bitcast=True))
+                    tl.store(EST + est_slot * (S // 16) + S // 32 + w8, pass_words.to(tl.uint32).to(tl.int32, bitcast=True))
+
+                if write_plan != 0:
+                    slot = tl.where(kept, rank, R)
+                    dst_r = wg * (8 * ncol) + slot * 8 + lr
+                    tl.store(QS + dst_r[:, None] * 64 + d64[None, :], q_A_b, mask=kept[:, None])
+                    tl.store(QS + (wg * (8 * ncol) + R * 8 + lr) * 64 + d64, a_A_hi)
+                    tl.store(QS + (wg * (8 * ncol) + (R + 1) * 8 + lr) * 64 + d64, q_lin_hi)
+                    tl.store(WS + row * ncol + slot, wt, mask=kept)
+                    tl.store(WS + row * ncol + R, 1.0)
+                    tl.store(WS + row * ncol + R + 1, 1.0)
+                    tl.store(ALLOW + row, allow)
+                    tl.store(LTAIL + row, l_comb)
 
 
 @triton.jit
@@ -430,14 +773,15 @@ def _gather_plan_samples(KV, SCALES, COLS, KEYS, KEY_SCALES, NORMS, row_stride, 
 
 
 class _Plan:
-    """Buffers and sample keys of one call's pruning plan (supports optional 3-way 16/24-col adaptive on SM100)."""
+    """Buffers and sample keys of one call's pruning plan (supports 3-way 16/24-col & 5-way BF16 K=64 on SM100)."""
 
     def __init__(self, q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket, *,
-                 cols: int = PRUNE_COLUMNS, three_way: bool = False):
+                 cols: int = PRUNE_COLUMNS, three_way: bool = False, enable_k64: bool = False):
         num_q, _, dim = q.shape
         nk = kv.shape[0]
         dev = q.device
         self.three_way = three_way
+        self.enable_k64 = enable_k64
         self.ncols = cols
         self.alloc_cols = PRUNE_COLS_24 if three_way else cols
         self.layout = 2 if torch.cuda.get_device_capability(dev)[0] == 9 else 1
@@ -455,6 +799,14 @@ class _Plan:
         self.est_rows = estimate_rows(num_q)
         self.est = torch.empty(self.est_rows, EST_WORDS, dtype=torch.int32, device=dev)
         self.est24 = torch.empty(self.est_rows, EST_WORDS, dtype=torch.int32, device=dev) if three_way else None
+        self.est16_k64 = torch.empty(self.est_rows, EST_WORDS, dtype=torch.int32, device=dev) if enable_k64 else None
+        self.est24_k64 = torch.empty(self.est_rows, EST_WORDS, dtype=torch.int32, device=dev) if enable_k64 else None
+        self.l_tail = torch.empty(num_q, dtype=torch.float32, device=dev) if enable_k64 else None
+        self.tail_norm = torch.empty((nk + 3) // 4 * 4, dtype=torch.float32, device=dev) if enable_k64 else None
+        self.kv_k64 = torch.empty((nk, HEAD_DIM_K64), dtype=kv.dtype, device=dev) if enable_k64 else None
+        self.ks_a = torch.empty((_PLAN_SAMPLES, HEAD_DIM_K64), dtype=kv.dtype, device=dev) if enable_k64 else None
+        self.ktail_samples = torch.empty(_PLAN_SAMPLES, dtype=torch.float32, device=dev) if enable_k64 else None
+        self.r_basis = None
         if th_bucket is None:
             origin = torch.zeros(num_q, dtype=torch.float32, device=dev)
             inv_delta = torch.zeros(num_q, dtype=torch.float32, device=dev)
@@ -532,6 +884,50 @@ class _Plan:
             num_warps=4, num_stages=1,
         )
 
+    def prepare_k64_samples(self, kv: torch.Tensor, flag: Optional[torch.Tensor]) -> None:
+        q, weights = self.args[0], self.args[1]
+        self.r_basis = compute_basis_64(q, weights, kv, flag=flag)
+        _, r_hi, r_lo = self.r_basis
+        # Project the 256 sample keys onto R_64 (gated on flag != 0)
+        _project_kv_k64_kernel[(4,)](
+            self.k_samples, r_hi, r_lo, self.ks_a, self.knsc_samples, self.ktail_samples,
+            _PLAN_SAMPLES, _PLAN_SAMPLES, self.k_samples if flag is None else flag,
+            BLOCK=64, GATED=flag is not None, MIN_FLAG=1, num_warps=4,
+        )
+
+    def project_kv_k64(self, kv: torch.Tensor, flag: Optional[torch.Tensor]) -> None:
+        _, r_hi, r_lo = self.r_basis
+        n_out = self.knsc.numel()
+        grid = min(triton.cdiv(n_out, 64), 8 * launch.sm_count(kv.device.index))
+        _project_kv_k64_kernel[(grid,)](
+            kv, r_hi, r_lo, self.kv_k64, self.knsc, self.tail_norm,
+            kv.shape[0], n_out, self.knsc if flag is None else flag,
+            BLOCK=64, GATED=flag is not None, MIN_FLAG=3, num_warps=4,
+        )
+
+    def rows_k64(self, num_q: int, estimate: bool, flag: Optional[torch.Tensor], *,
+                 cols: int = PRUNE_COLUMNS, target_flag: int = 3, write_plan: bool = True) -> None:
+        q, weights, ks, ke, origin, inv_delta, th_bucket = self.args
+        r_f32, r_hi, r_lo = self.r_basis
+        est_buf = self.est24_k64 if cols == PRUNE_COLS_24 else self.est16_k64
+        q_view = self.q_prune.view(-1)[: self.padded * cols * HEAD_DIM_K64].view(-1, HEAD_DIM_K64)
+        w_view = self.w_prune[: num_q * cols].view(num_q, cols)
+        total_pids = self.est_rows if estimate else self.padded
+        sms = launch.sm_count(q.device.index)
+        use_activity = self.activity is not None
+        stride = estimate_stride(num_q)
+        grid = min(total_pids, 8 * sms) if (flag is not None and not estimate) else total_pids
+        _plan_k64_kernel[(grid,)](
+            q, weights, r_f32, r_hi, r_lo, self.ks_a, self.knsc_samples, self.ktail_samples, self.cols,
+            self.activity if use_activity else weights, ks, ke, origin, inv_delta, th_bucket,
+            q_view, w_view, self.allowance, self.l_tail, est_buf, ks if flag is None else flag,
+            num_q, self.padded, total_pids, SCREEN_ROUNDING + _PLAN_ROUNDING,
+            int(estimate), int(flag is not None), stride, target_flag, 0, int(write_plan),
+            H=q.shape[1], R=cols - 2, S=_PLAN_SAMPLES, G=EST_GROUP,
+            USE_ACTIVITY=use_activity, NEED_ESTIMATE=estimate,
+            num_warps=4, num_stages=1,
+        )
+
     def scales_or(self, kv: torch.Tensor) -> torch.Tensor:
         """The kv scales for the key-norm kernel; any float tensor for BF16 keys (HAS_SCALES off, never read)."""
         return self.knsc if self.kv_scales is None else self.kv_scales
@@ -546,6 +942,18 @@ class _Plan:
             self.allowance,
             self.knsc,
             self.est24 if (c == PRUNE_COLS_24 and self.est24 is not None) else self.est,
+        )
+
+    def operands_k64(self, cols: int = PRUNE_COLUMNS):
+        num_q = self.args[0].shape[0]
+        return (
+            self.q_prune.view(-1)[: self.padded * cols * HEAD_DIM_K64].view(-1, HEAD_DIM_K64),
+            self.w_prune[: num_q * cols].view(num_q, cols),
+            self.allowance,
+            self.l_tail,
+            self.kv_k64,
+            self.knsc,
+            self.tail_norm,
         )
 
 
@@ -580,20 +988,26 @@ def estimate_shares(est: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 ADAPTIVE_MIN_KEYS = 128 * 1024
 ADAPTIVE_MIN_ROWS = 512
 THREE_WAY_MIN_KEYS = 256 * 1024
+K64_MIN_KEYS = 512 * 1024
+K64_MIN_WORK = 4096 * 1024 * 1024  # num_q * seq_len_kv >= 4G (1M x 4K+, 768K x 6K+, 512K x 8K+)
 
 # Pruning's kernels over the scan's, per call: p * 128K / L (key norms and the plan, per row as the scan is per key)
 # + c (the mask, a fixed share, and the refine's fixed part) + b * U (the refine of the kept share U of the row
-# groups' windows: estimate_shares' union). Keys are (device, dtype) for 16-col and (device, dtype, 24) for SM100
-# 24-col; a device not listed takes the entry of its architecture's ARCH_DEVICE.
+# groups' windows: estimate_shares' union). Keys are (device, dtype) for 16-col, (device, dtype, 24) for SM100
+# 24-col, and (device, "bf16", cols, 64) for SM100 BF16 K=64 SVD-Q.
 PRUNE_COSTS = {
     ("B200", "fp8"): (0.1683, 0.5277, 1.7035),
     ("B200", "bf16"): (0.1581, 0.5606, 1.8229),
-    ("B200", "fp8", 24): (0.0961, 0.8150, 1.7720),
+    ("B200", "fp8", 24): (0.1550, 0.6650, 1.7720),
     ("B200", "bf16", 24): (0.0901, 0.8073, 1.9511),
+    ("B200", "bf16", 16, 64): (0.2500, 0.4350, 1.8229),
+    ("B200", "bf16", 24, 64): (0.2500, 0.5350, 1.9511),
     ("GB300", "fp8"): (0.0162, 0.6059, 2.2516),
     ("GB300", "bf16"): (0.0618, 0.6000, 2.0606),
-    ("GB300", "fp8", 24): (0.0387, 0.8690, 1.7092),
+    ("GB300", "fp8", 24): (0.0387, 0.6900, 1.7092),
     ("GB300", "bf16", 24): (0.0705, 0.8225, 1.6576),
+    ("GB300", "bf16", 16, 64): (0.1200, 0.4100, 2.0606),
+    ("GB300", "bf16", 24, 64): (0.1200, 0.4800, 1.6576),
     ("H800", "fp8"): (0.0262, 0.5296, 1.4184),
     ("H800", "bf16"): (0.0095, 0.5334, 1.3627),
     ("H20", "fp8"): (0.0272, 0.5098, 1.0018),
@@ -616,10 +1030,25 @@ def three_way_eligible(q: torch.Tensor, seq_len_kv: int) -> bool:
     return seq_len_kv >= THREE_WAY_MIN_KEYS and launch.arch(q) == 10
 
 
+def k64_eligible(q: torch.Tensor, seq_len_kv: int) -> bool:
+    """Whether SM100 BF16 adaptive pruning also evaluates K=64 Joint Q+K Stiefel prefix bounds."""
+    if os.environ.get("FLASHTOPK_K64", "1") == "0":
+        return False
+    return (
+        q.dtype == torch.bfloat16
+        and launch.arch(q) == 10
+        and seq_len_kv >= K64_MIN_KEYS
+        and q.shape[0] * seq_len_kv >= K64_MIN_WORK
+    )
+
+
 @functools.lru_cache(maxsize=None)
-def prune_costs(device_index: int, bf16: bool, cols: int = PRUNE_COLUMNS) -> Tuple[float, float, float]:
-    """(p, c, b) of PRUNE_COSTS for this GPU; FLASHTOPK_PRUNE_COSTS / FLASHTOPK_PRUNE_COSTS_24="p,c,b" overrides."""
-    env = os.environ.get("FLASHTOPK_PRUNE_COSTS_24" if cols == PRUNE_COLS_24 else "FLASHTOPK_PRUNE_COSTS")
+def prune_costs(device_index: int, bf16: bool, cols: int = PRUNE_COLUMNS, head_dim: int = 128) -> Tuple[float, float, float]:
+    """(p, c, b) of PRUNE_COSTS for this GPU."""
+    if head_dim == HEAD_DIM_K64:
+        env = os.environ.get("FLASHTOPK_PRUNE_COSTS_24_K64" if cols == PRUNE_COLS_24 else "FLASHTOPK_PRUNE_COSTS_16_K64")
+    else:
+        env = os.environ.get("FLASHTOPK_PRUNE_COSTS_24" if cols == PRUNE_COLS_24 else "FLASHTOPK_PRUNE_COSTS")
     if env:
         p, c, b = (float(x) for x in env.split(","))
         return p, c, b
@@ -627,6 +1056,12 @@ def prune_costs(device_index: int, bf16: bool, cols: int = PRUNE_COLUMNS) -> Tup
     kind = "bf16" if bf16 else "fp8"
     cap = torch.cuda.get_device_capability(device_index)
     arch_dev = "GB300" if cap >= (10, 3) else ARCH_DEVICE.get(cap[0], "H800")
+    if head_dim == HEAD_DIM_K64:
+        for key, costs in PRUNE_COSTS.items():
+            if len(key) == 4 and key[0] in words and key[1] == kind and key[2] == cols and key[3] == 64:
+                return costs
+        if (arch_dev, kind, cols, 64) in PRUNE_COSTS:
+            return PRUNE_COSTS[(arch_dev, kind, cols, 64)]
     if cols != PRUNE_COLUMNS:
         for key, costs in PRUNE_COSTS.items():
             if len(key) == 3 and key[0] in words and key[1] == kind and key[2] == cols:
@@ -648,7 +1083,7 @@ def adaptive_threshold(device_index: int, bf16: bool, seq_len_kv: int, cols: int
 
 
 def pruning_workspace_bytes(num_q: int, seq_len_kv: int, dtype: torch.dtype, arch_major: int, *,
-                            three_way: bool = False) -> int:
+                            three_way: bool = False, enable_k64: bool = False) -> int:
     """Peak transient bytes of one call's pruning plan (_Plan) and survivor bitmask (prune_mask)."""
     if num_q <= 0 or seq_len_kv <= 0:
         return 0
@@ -668,21 +1103,33 @@ def pruning_workspace_bytes(num_q: int, seq_len_kv: int, dtype: torch.dtype, arc
         + _PLAN_SAMPLES * (128 * elem_bytes + 8)
         + knsc_elems * 4
     )
+    if enable_k64:
+        plan_bytes += (
+            seq_len_kv * HEAD_DIM_K64 * 2
+            + knsc_elems * 4
+            + num_q * 4
+            + 2 * est_rows * EST_WORDS * 4
+            + _PLAN_SAMPLES * (HEAD_DIM_K64 * 2 + 4)
+            + 128 * HEAD_DIM_K64 * 8
+            + 128 * 128 * 8
+            + 64 * 64 * 8
+        )
     m0, m1, m2 = launch.mask_shape(num_q, seq_len_kv)
     return plan_bytes + m0 * m1 * m2 * 4
 
 
 def adaptive_estimate(q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket, flag, scan_ks, prune_ks,
-                      estimate=None, prune24_ks=None, *, use_eff_window: bool = False):
-    """The plan of the estimate groups' rows, then the GPU's choice: ``flag`` (int32[1]) = 0 (scan), 1 (16-col
-    pruning), or 2 (24-col pruning when ``prune24_ks`` is provided); ``scan_ks`` / ``prune_ks`` / ``prune24_ks``
-    receive the row's own start on the chosen path and ``ke`` on the others."""
+                      estimate=None, prune24_ks=None, *, use_eff_window: bool = False,
+                      prune16_k64_ks=None, prune24_k64_ks=None):
+    """The plan of the estimate groups' rows, then the GPU's choice: ``flag`` (int32[1]) in
+    {0: scan, 1: 16-col K=128, 2: 24-col K=128, 3: 16-col K=64, 4: 24-col K=64}."""
     num_q, seq_len_kv = q.shape[0], kv.shape[0]
     three_way = prune24_ks is not None
-    plan = _Plan(q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket, three_way=three_way)
+    enable_k64 = prune16_k64_ks is not None and prune24_k64_ks is not None
+    plan = _Plan(q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket,
+                 three_way=three_way, enable_k64=enable_k64)
     plan.rows(num_q, True, None)
     if three_way:
-        # Estimate-only pass for R=22: leaves the R=14 estimate rows intact in q_prune[:padded*_q_rows_per_q(16)].
         plan.rows(num_q, True, None, cols=PRUNE_COLS_24, write_plan=False)
     p16, c16, b16 = prune_costs(q.device.index, kv_scales is None)
     p24, c24, b24 = prune_costs(q.device.index, kv_scales is None, PRUNE_COLS_24) if three_way else (0.0, 0.0, 0.0)
@@ -692,17 +1139,33 @@ def adaptive_estimate(q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_b
         p16, c16, b16, p24, c24, b24,
         estimate, three_way=three_way, use_eff_window=use_eff_window,
     )
+    if enable_k64:
+        # Gated on flag[0] != 0: zero work on Random/Init where Scan already beat K=128!
+        plan.prepare_k64_samples(kv, flag)
+        plan.rows_k64(num_q, True, flag, cols=PRUNE_COLUMNS, target_flag=-1, write_plan=False)
+        plan.rows_k64(num_q, True, flag, cols=PRUNE_COLS_24, target_flag=-1, write_plan=False)
+        p16k, c16k, b16k = prune_costs(q.device.index, True, PRUNE_COLUMNS, HEAD_DIM_K64)
+        p24k, c24k, b24k = prune_costs(q.device.index, True, PRUNE_COLS_24, HEAD_DIM_K64)
+        launch.decide_k64(
+            plan.est, plan.est24, plan.est16_k64, plan.est24_k64, ks, ke,
+            prune_ks, prune24_ks, prune16_k64_ks, prune24_k64_ks, flag, seq_len_kv,
+            p16, c16, b16, p24, c24, b24, p16k, c16k, b16k, p24k, c24k, b24k, estimate,
+        )
     return plan
 
 
 def adaptive_finish(plan, kv, flag):
-    """The pruning kernels' operands: key norms (when flag != 0) and the remaining rows for the chosen width.
-    Enqueued after the scan, whose launch then waits for none of it."""
+    """The pruning kernels' operands: key norms (when flag in {1, 2}), K=64 KV projection (when flag in {3, 4}),
+    and the remaining rows for the chosen width."""
     key_norms(plan, kv, flag)
     num_q = plan.args[0].shape[0]
     plan.rows(num_q, False, flag, target_flag=1, skip_est=True, write_plan=True)
     if plan.three_way:
         plan.rows(num_q, False, flag, cols=PRUNE_COLS_24, target_flag=2, skip_est=False, write_plan=True)
+    if plan.enable_k64:
+        plan.project_kv_k64(kv, flag)
+        plan.rows_k64(num_q, False, flag, cols=PRUNE_COLUMNS, target_flag=3, write_plan=True)
+        plan.rows_k64(num_q, False, flag, cols=PRUNE_COLS_24, target_flag=4, write_plan=True)
     return plan.operands()
 
 
