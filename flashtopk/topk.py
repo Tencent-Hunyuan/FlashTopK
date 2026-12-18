@@ -29,11 +29,18 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from . import plan as planner
-from .kernels import launch
-from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, PRUNE_COLS_24, QSA_HEADS
-from .kernels.selection import H_CAND_MAX, HEALTH_WORDS, RECOVERY_ROWS
-from .recovery import Recovery, recovery_splits, recovery_stage_rows
+# Protocol constants must not import the CUDA/CuTe implementation.
+# Values match flashtopk.kernels.common / kernels.selection.
+HEAD_DIM, NEXT_N, NUM_HEADS, QSA_HEADS, PRUNE_COLS_24 = 128, 8, 32, 4, 24
+H_CAND_MAX, HEALTH_WORDS, RECOVERY_ROWS = 3, 8, 64
+
+
+def _load_cuda():
+    global planner, launch, Recovery, recovery_splits, recovery_stage_rows
+    if "Recovery" not in globals():
+        from . import plan as planner
+        from .kernels import launch
+        from .recovery import Recovery, recovery_splits, recovery_stage_rows
 
 NUM_BUCKETS = 256
 # Prime sample budgets avoid exact integer-stride aliasing on power-of-two / Pool4 chunked KV lengths.
@@ -135,6 +142,7 @@ def will_prune(rows: int, keys: int, *, dtype: torch.dtype = torch.float8_e4m3fn
         raise ValueError(f"dtype must be torch.float8_e4m3fn or torch.bfloat16, got {dtype}")
     if num_heads == QSA_HEADS:
         return False
+    _load_cuda()
     if rows < planner.ADAPTIVE_MIN_ROWS or keys < planner.ADAPTIVE_MIN_KEYS:
         return False
     dev_idx = _device_index(device)
@@ -154,7 +162,12 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
                     device: Optional[Union[torch.device, str, int]] = None,
                     num_heads: int = NUM_HEADS) -> int:
     """Peak device memory (bytes) of a Selector planned for ``(max_rows, max_kv)`` plus per-call transient buffers
-    (pruning plan and survivor mask when ``pruning`` can activate, and SM90's transposed Q operand for 32-head DSA)."""
+    (pruning plan and survivor mask when ``pruning`` can activate, and SM90's transposed Q operand for 32-head DSA).
+    device='npu:...' instead reports persistent Ascend tensor storage, not peak execution memory (see docs/ascend.md).
+    """
+    if device is not None and str(device).split(":")[0] == "npu":
+        from .backends.ascend import workspace_bytes as ascend_workspace_bytes
+        return ascend_workspace_bytes(max_rows, max_kv, topk, chunk_size, return_scores)
     if max_rows < 0 or max_kv < 0:
         raise ValueError(f"max_rows and max_kv must be non-negative, got {max_rows}, {max_kv}")
     if num_heads not in SUPPORTED_HEADS:
@@ -165,6 +178,7 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
         raise ValueError(f"pruning must be one of {PRUNING}, got {pruning!r}")
     if num_heads == QSA_HEADS and pruning == "always":
         raise ValueError("4-head QSA does not support key pruning (use pruning='off' or 'adaptive')")
+    _load_cuda()
     max_rows = min(max_rows, chunk_size or DEFAULT_CHUNK_SIZE)
     if max_rows == 0:
         return 0
@@ -216,8 +230,14 @@ def windows_from_cu_seqlens(cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tens
 
 def supported(q: torch.Tensor, kv: Optional[torch.Tensor] = None) -> bool:
     """Whether the kernels take these operands: [num_q, 4|32, 128] queries and [seq_len_kv, 128] keys, both FP8 E4M3
-    or both BF16, on an SM90 or SM100 GPU."""
-    return launch.supported(q, kv)
+    or both BF16, on an SM90 or SM100 GPU, or an Ascend NPU (32 heads, KV length <= 2**31-1)."""
+    if q.device.type == "npu":
+        from .backends.ascend import supported as ascend_supported
+        return ascend_supported(q, kv)
+    if not q.is_cuda:
+        return False
+    _load_cuda()
+    return (kv is None or kv.device == q.device) and launch.supported(q, kv)
 
 
 @dataclasses.dataclass
@@ -230,6 +250,8 @@ class Info:
     health: torch.Tensor
     _pruned: object  # a bool, or the device flag adaptive pruning set
     _estimate: Optional[torch.Tensor] = None  # adaptive pruning's group estimate
+    pruning_stats: Optional[torch.Tensor] = None  # Ascend int64[2]: screened/live 32-key tiles (excluding probes/recovery)
+    window_errors: Optional[torch.Tensor] = None  # Ascend int64[1], read explicitly to synchronize
 
     @property
     def pruned(self) -> bool:
@@ -259,6 +281,12 @@ def _env_default(name: str, default: str) -> str:
 class Selector:
     """Top-k selection with its workspace.
 
+    Ascend accepts the same BF16/FP8 operands and result contract, with native
+    FP8 scoring or explicit decoded-BF16 compatibility mode. Its device-driven
+    path validates window values into Info.window_errors; run_checked() or
+    check_status() explicitly synchronizes to report invalid windows. Plan and
+    warm up the intended shapes before NPUGraph capture. CUDA details follow.
+
     plan(max_rows, max_kv) allocates for calls up to that size and compiles every kernel those calls take; run(...)
     then holds no memory past the plan and its outputs (`out` reuses the caller's; a few small per-call buffers go
     through PyTorch's caching allocator) and never synchronizes, so it can be captured in a CUDA graph for one shape.
@@ -271,6 +299,18 @@ class Selector:
                  device: Optional[torch.device] = None, pruning: Optional[str] = None,
                  chunk_size: Optional[int] = None, return_scores: bool = False,
                  score_divisor: float = 1.0):
+        self._ascend_backend = None
+        if device is not None and str(device).split(":")[0] == "npu":
+            from .backends.ascend import AscendSelector
+            self._ascend_backend = AscendSelector(topk, num_heads, dtype, device, pruning, chunk_size, return_scores)
+            for name in ("topk", "dtype", "device", "pruning", "chunk_size", "return_scores"):
+                setattr(self, name, getattr(self._ascend_backend, name))
+            self.max_rows = self.max_kv = 0
+            self.last_info = None
+            return
+        if device is not None and torch.device(device).type != "cuda":
+            raise ValueError("FlashTopK requires a CUDA or Ascend device")
+        _load_cuda()
         if num_heads not in SUPPORTED_HEADS:
             raise ValueError(f"num_heads must be one of {SUPPORTED_HEADS}, got {num_heads}")
         if not 1 <= topk <= MAX_TOPK:
@@ -312,6 +352,10 @@ class Selector:
         """Allocate the workspace for calls of up to max_rows rows (at most chunk_size of them at once) and max_kv
         keys, growing an earlier plan geometrically in max_kv, and with warmup compile every CuTe kernel variant the
         calls can take."""
+        if self._ascend_backend is not None:
+            self._ascend_backend.plan(max_rows, max_kv, warmup)
+            self.max_rows, self.max_kv = self._ascend_backend.max_rows, self._ascend_backend.max_kv
+            return self
         if warmup:
             words_per_head = HEAD_DIM * torch.empty((), dtype=self.dtype).element_size() // 4
             launch.warmup(torch.cuda.get_device_capability(self.device)[0], self.dtype == torch.bfloat16, self.topk,
@@ -398,6 +442,11 @@ class Selector:
         """(scores [num_q, topk] float32, indices [num_q, topk] int32) of q [num_q, num_heads, 128] against kv
         [seq_len_kv, 128] (FP8 with optional kv_scales for 4-head QSA, or BF16), weights [num_q, num_heads] float32
         (or None for unit-weight 4-head QSA) and row windows [ks, ke) with return_scores; else indices alone."""
+        if self._ascend_backend is not None:
+            result = self._ascend_backend.run(q, kv, weights, ks, ke, kv_scales, out)
+            self.last_info = self._ascend_backend.last_info
+            self.max_rows, self.max_kv = self._ascend_backend.max_rows, self._ascend_backend.max_kv
+            return result
         self._check(q, kv, weights, ks, ke, kv_scales)
         num_q, seq_len_kv = q.shape[0], kv.shape[0]
         topk = self.topk
@@ -455,6 +504,17 @@ class Selector:
             elif pruned is not False:
                 torch.maximum(pruned_any, pruned, out=pruned_any)
         self.last_info = Info(total, pruned_any, estimate)
+        return result
+
+    def check_status(self):
+        """Synchronize Ascend's last window-validation status and raise on error."""
+        if self._ascend_backend is not None:
+            self._ascend_backend.check_status()
+
+    def run_checked(self, *args, **kwargs):
+        """Run selection, then explicitly check the device window status."""
+        result = self.run(*args, **kwargs)
+        self.check_status()
         return result
 
     def _run_rows(self, q, kv, kv_scales, weights, ks, ke, scores, indices):
