@@ -13,23 +13,26 @@ See the [README](../README.md) for the score, installation and a first call.
 
 ```python
 flashtopk.select(q, kv, weights, ks, ke, kv_scales=None, topk=2048, pruning=None, out=None, chunk_size=None,
-                 return_scores=False) -> indices, or (scores, indices)
+                 return_scores=False, score_divisor=1.0) -> indices, or (scores, indices)
 """Each query row's top-k keys under the indexer score.
-Keeps one Selector per (device, dtype, topk, pruning, chunk_size, return_scores); its workspace grows to the largest
-call seen.
+Keeps one Selector per (device, num_heads, dtype, topk, pruning, chunk_size, return_scores, score_divisor); its
+workspace grows to the largest call seen.
 
 Arguments:
-    q: (num_q, 32, 128), torch.float8_e4m3fn or torch.bfloat16. The indexer queries.
+    q: (num_q, 32, 128) or (num_q, 4, 128), torch.float8_e4m3fn or torch.bfloat16. The indexer queries.
     kv: (seq_len_kv, 128), the dtype of q. The indexer keys, contiguous (no paged KV cache).
-    weights: (num_q, 32), float32. The per-head weights of each query row.
+    weights: (num_q, num_heads), float32. Per-head weights of each query row. Optional (None -> all ones) for
+        4-head QSA indexers.
     ks, ke: (num_q,), int32. Each row's window of keys [ks, ke).
-    kv_scales: (seq_len_kv,), float32. The per-key scales of FP8 keys. None for BF16 keys.
+    kv_scales: (seq_len_kv,), float32. The per-key scales of FP8 keys. None for BF16 keys, or for unscaled FP8
+        keys with 4-head QSA indexers.
     topk: int in [1, 4096]. The keys to select per row.
-    pruning: "adaptive", "always" or "off". Default: $FLASHTOPK_PRUNING, else "adaptive".
+    pruning: "adaptive", "always" or "off". Default: $FLASHTOPK_PRUNING, else "adaptive" (always off for 4-head QSA).
     out: indices, or (scores, indices) with return_scores, optional. Buffers to write the result into.
     chunk_size: int. The query rows processed at once. A call with more rows, such as a whole prefill, runs in
         slices of chunk_size rows and returns the same bits. Default: flashtopk.DEFAULT_CHUNK_SIZE (65536).
     return_scores: bool. Whether to return the scores with the indices, num_q * topk * 4 bytes more. Default: False.
+    score_divisor: float > 0. Optional scalar divisor applied to each score (e.g. math.sqrt(128) for QSA). Default: 1.0.
 Return:
     indices: (num_q, topk), int32. Key indices into kv, by descending score; equal scores in ascending index order.
         A window shorter than topk is padded with -1.
@@ -44,9 +47,9 @@ A `Selector` owns its workspace. Use it to allocate memory and compile the kerne
 
 ```python
 selector = flashtopk.Selector(topk=2048, num_heads=32, dtype=torch.float8_e4m3fn, device=None, pruning=None,
-                              chunk_size=None, return_scores=False)
-"""topk, pruning, chunk_size, return_scores: as in flashtopk.select.
-num_heads: must be 32. dtype: torch.float8_e4m3fn or torch.bfloat16. device: default the current CUDA device.
+                              chunk_size=None, return_scores=False, score_divisor=1.0)
+"""topk, pruning, chunk_size, return_scores, score_divisor: as in flashtopk.select.
+num_heads: 32 (DSA) or 4 (QSA). dtype: torch.float8_e4m3fn or torch.bfloat16. device: default the current CUDA device.
 """
 
 selector.plan(max_rows, max_kv, warmup=True) -> Selector
@@ -81,11 +84,12 @@ indices = selector.run(q, kv, weights, ks, ke, kv_scales)
 ## Other interfaces
 
 ```python
-flashtopk.will_prune(rows, keys, *, dtype=torch.float8_e4m3fn, device=None) -> bool
-"""Whether adaptive key pruning can activate for a call of rows query rows over keys keys on device."""
+flashtopk.will_prune(rows, keys, *, dtype=torch.float8_e4m3fn, device=None, num_heads=32) -> bool
+"""Whether adaptive key pruning can activate for a call of rows query rows over keys keys on device (always False
+for 4-head QSA)."""
 
 flashtopk.workspace_bytes(max_rows, max_kv, topk=2048, chunk_size=None, return_scores=False, *,
-                          dtype=torch.float8_e4m3fn, pruning="adaptive", device=None) -> int
+                          dtype=torch.float8_e4m3fn, pruning="adaptive", device=None, num_heads=32) -> int
 """Peak device memory (bytes) of one call: Selector workspace plus pruning plan, survivor mask, and SM90 Q operand."""
 
 flashtopk.windows_from_cu_seqlens(cu_seqlens_q, cu_seqlens_k) -> (ks, ke)
@@ -95,12 +99,12 @@ The queries of sequence i are the last of its keys. Query t of sequence i sees k
 """
 
 torch.ops.flashtopk.select(q, kv, weights, ks, ke, kv_scales, topk, pruning=None, chunk_size=None,
-                           return_scores=False) -> (scores, indices)
+                           return_scores=False, score_divisor=1.0) -> (scores, indices)
 """flashtopk.select as a custom op, so torch.compile traces through it. scores is empty, (num_q, 0), unless
 return_scores."""
 
 flashtopk.supported(q, kv=None) -> bool
-"""Whether the kernels take these operands on this GPU (shapes, dtypes, SM90 or SM100)."""
+"""Whether the kernels take these operands on this GPU (shapes [num_q, 4|32, 128], FP8 or BF16, SM90 or SM100)."""
 ```
 
 ## Configuration

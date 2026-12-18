@@ -28,9 +28,12 @@ from .simt import THREADS
 
 
 class Triage:
-    def __init__(self, words_per_head: int, sm90: bool):
+    def __init__(self, words_per_head: int, sm90: bool, heads: int = NUM_HEADS, has_weights: bool = True):
         self.words_per_head = words_per_head
         self.sm90 = sm90
+        self.heads = heads
+        self.has_weights = has_weights
+        self.sm90_permute = sm90 and heads == NUM_HEADS
 
     @cute.jit
     def __call__(
@@ -94,9 +97,9 @@ class Triage:
                 mSks[slot] = s
                 mSke[slot] = e
             if row >= 0:
-                for i in cutlass.range(tid, NUM_HEADS * wph, THREADS, unroll=4):
-                    dst = slot * (NUM_HEADS * wph) + i
-                    if cutlass.const_expr(self.sm90):
+                for i in cutlass.range(tid, self.heads * wph, THREADS, unroll=4):
+                    dst = slot * (self.heads * wph) + i
+                    if cutlass.const_expr(self.sm90_permute):
                         # scan_sm90.q_n_of: row 2b + a, head 2c + e of an 8-row tile is operand row
                         # 128a + 8c + 2b + e.
                         head = i // wph
@@ -105,8 +108,9 @@ class Triage:
                             + 2 * (r // 2) + head % 2
                         dst = op_row * wph + (i - head * wph)
                     mQg[dst] = mQ[(row, i)]
-                if tid < NUM_HEADS:
-                    mWg[(slot, tid)] = mW[(row, tid)]
+                if cutlass.const_expr(self.has_weights):
+                    if tid < self.heads:
+                        mWg[(slot, tid)] = mW[(row, tid)]
         else:
             r = (bid - RECOVERY_ROWS) * THREADS + tid
             if r < num_q:

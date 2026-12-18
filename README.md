@@ -28,6 +28,7 @@ On a full prefill, FlashTopK is 1.7-3.3x faster than dense scoring + FlashInfer 
 | Sparse attention | Models | GPUs | Operands |
 |---|---|---|---|
 | Token-level selection, as in [DeepSeek Sparse Attention (DSA)](https://arxiv.org/abs/2512.02556) | [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1), [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2), [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3), [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash), [Hy4-preview](https://huggingface.co/tencent/Hy4-preview): indexers of 32 heads × 128 | NVIDIA Hopper (SM90): H800, H20, H100, H200; NVIDIA SM100 and SM103 | FP8 or BF16, `topk` up to 4096 |
+| Block-level selection, as in QSA ([Qwen3.8-Flash-Next](https://arxiv.org/abs/2608.30320)) | Qwen3.8-Flash-Next: indexers of 4 heads × 128 (optional `weights`, optional `score_divisor`) | NVIDIA SM100 and SM103 (tuned & verified); NVIDIA Hopper (SM90) | Unscaled or scaled FP8, or BF16, `topk` up to 4096 |
 
 [Hardware and model support](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/docs/hardware.md) lists which GPUs are tuned.
 
@@ -109,7 +110,7 @@ The [performance report](https://github.com/Tencent-Hunyuan/FlashTopK/blob/main/
 
 ## Roadmap
 
-- Block-level learned sparse attention, such as CSA in [DeepSeek-V4](https://arxiv.org/abs/2606.19348) and QSA in [Qwen3.8-Flash-Next](https://arxiv.org/abs/2608.30320).
+- Block-level learned sparse attention for CSA in [DeepSeek-V4](https://arxiv.org/abs/2606.19348) (QSA in [Qwen3.8-Flash-Next](https://arxiv.org/abs/2608.30320) is supported).
 - Paged KV cache; today the keys must be contiguous, with one contiguous window per query row.
 - Indexers with other head counts, such as the 64 heads of DeepSeek-V3.2.
 

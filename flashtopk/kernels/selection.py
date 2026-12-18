@@ -34,11 +34,15 @@ from cutlass._mlir.dialects import arith as _mlir_arith
 from cutlass.cutlass_dsl import dsl_user_op
 
 from .common import (
+    abs_f32,
     add_rn,
     ctz_u32,
     div_rn,
+    fma_rn,
     fmax,
     fmin,
+    i32_to_f32_rn,
+    lanemask_lt,
     load_global_v4_b32,
     loose_raw_gate,
     mul_rn,
@@ -165,9 +169,28 @@ def order_high_score(high) -> Float32:
 
 
 @cute.jit
+def ieee_bin12(rk: cutlass.Uint32) -> Int32:
+    """Monotone 12-bit bin [0..4095] from rank_key(-score): higher score -> higher bin."""
+    return Int32((rk ^ cutlass.Uint32(0xFFFFFFFF)) >> cutlass.Uint32(20))
+
+
+@cute.jit
+def ieee_sub12(rk: cutlass.Uint32) -> Int32:
+    """Next 12 mantissa bits [0..4095] from rank_key(-score) within a 12-bit prefix: higher score -> higher bin."""
+    return Int32(((rk ^ cutlass.Uint32(0xFFFFFFFF)) >> cutlass.Uint32(8)) & cutlass.Uint32(0xFFF))
+
+
+@cute.jit
 def fast_bin12(score, worst, inv_span) -> Int32:
     """Monotone linear 12-bit bucket [0, 4095] of finite score >= worst (higher score -> higher bucket)."""
     b = f32_to_i32_rz(mul_rn(sub_rn(score, worst), inv_span))
+    return min(max(b, Int32(0)), Int32(HIST12_BINS - 1))
+
+
+@cute.jit
+def fast_bin12_neg_fma(v, neg_inv_span, bias) -> Int32:
+    """Single-FFMA monotone 12-bit bucket [0, 4095] from v = -score: (-v - worst) * inv_span = fma(v, -inv_span, bias)."""
+    b = f32_to_i32_rz(fma_rn(v, neg_inv_span, bias))
     return min(max(b, Int32(0)), Int32(HIST12_BINS - 1))
 
 
@@ -250,7 +273,9 @@ class Select:
         stats: Int32,
         stream: cuda.CUstream,
     ):
-        min_blocks = 4 if self.topk <= 2048 else 2
+        fast_max = 4096 if (self.topk <= 512 and self.source in (CANDIDATES, STAGED)) else FAST_MAX
+        min_blocks = 5 if self.topk <= 512 else (4 if self.topk <= 2048 else 2)
+        self.fast_max = fast_max
         self.kernel(
             values, idx, cand_cnt, ks, ke, row_map, origin, inv_delta, th_bucket,
             scores, indices, health, bad_rows, splits, stats,
@@ -280,11 +305,10 @@ class Select:
         lo0, lo1, lo2, lo3 = load_shared_v4_b32(hist + w_base * 4)
         hi0, hi1, hi2, hi3 = load_shared_v4_b32(hist + (w_base + 4) * 4)
         words_desc = (hi3, hi2, hi1, hi0, lo3, lo2, lo1, lo0)
-        # A row has at most FAST_MAX entries, so neither half of the packed sum can carry.
-        packed_total = Int32(0)
+        mine = Int32(0)
         for k in cutlass.range_constexpr(8):
-            packed_total = packed_total + words_desc[k]
-        mine = (packed_total & 0xFFFF) + (packed_total >> 16)
+            w_k = words_desc[k]
+            mine = mine + (w_k & Int32(0xFFFF)) + ((w_k >> Int32(16)) & Int32(0xFFFF))
         incl, _ = block_inclusive_scan_i32(mine, sScan, tid)
         running = incl - mine
         my_max_above = Int32(0)
@@ -292,8 +316,8 @@ class Select:
             packed_desc = []
             for k in cutlass.range_constexpr(8):
                 word = words_desc[k]
-                chi = word >> 16
-                clo = word & 0xFFFF
+                chi = (word >> Int32(16)) & Int32(0xFFFF)
+                clo = word & Int32(0xFFFF)
                 off_lo = running + chi
                 end = off_lo + clo
                 my_max_above = max(my_max_above, select_i32(off_lo < K, chi, Int32(0)))
@@ -309,10 +333,10 @@ class Select:
                 for k in cutlass.range_constexpr(8):
                     w_idx = w_base + (7 - k)
                     word = words_desc[k]
-                    chi = word >> 16
-                    clo = word & 0xFFFF
-                    off_hi = packed_desc[k] >> 16
-                    off_lo = packed_desc[k] & 0xFFFF
+                    chi = (word >> Int32(16)) & Int32(0xFFFF)
+                    clo = word & Int32(0xFFFF)
+                    off_hi = (packed_desc[k] >> Int32(16)) & Int32(0xFFFF)
+                    off_lo = packed_desc[k] & Int32(0xFFFF)
                     crosses_hi = (off_hi < K) & (off_lo >= K)
                     crosses_lo = (off_lo < K) & (off_lo + clo >= K)
                     pivot = select_i32(crosses_hi, w_idx * 2 + 1, pivot)
@@ -461,6 +485,201 @@ class Select:
         return done
 
     @cute.jit
+    def _stream_ieee12_staged(
+        self, n, row, lo, out_row, mVal, mIdx, mIndices, mScores, sKey, sPlace, sCount, hist, sTie,
+        sScan, sState, state, tid, lane, warp, lt_mask,
+        K: cutlass.Constexpr, items: cutlass.Constexpr, place_off: cutlass.Constexpr, src: cutlass.Constexpr,
+    ):
+        """Streaming 1-pass IEEE-12 histogram + 24-bit refinement for STAGED rows with fast_max < n <= 32768."""
+        need_fb = cutlass.Boolean(False)
+        valid = Int32(0)
+        written = Int32(0)
+        done = cutlass.Boolean(False)
+        for u in cutlass.range_constexpr(HIST12_WORDS // (THREADS * 4)):
+            store_shared_v4_b32(hist + (tid + u * THREADS) * 16, Int32(0), Int32(0), Int32(0), Int32(0))
+        cute.arch.sync_threads()
+
+        row_addr = mVal.iterator.toint() + (
+            cutlass.Int64(row) * cutlass.Int64(mVal.layout.stride[0]) + cutlass.Int64(lo)
+        ) * cutlass.Int64(4)
+        aligned16 = (row_addr & cutlass.Int64(15)) == cutlass.Int64(0)
+        fin = Int32(0)
+        for base in cutlass.range(0, n, THREADS * 8, unroll=1):
+            p0 = base + tid * 4
+            p1 = p0 + THREADS * 4
+            ok0 = aligned16 & (p0 + Int32(4) <= n)
+            ok1 = aligned16 & (p1 + Int32(4) <= n)
+            a0, a1, a2, a3 = Int32(0), Int32(0), Int32(0), Int32(0)
+            b0, b1, b2, b3 = Int32(0), Int32(0), Int32(0), Int32(0)
+            if ok0:
+                a0, a1, a2, a3 = load_global_v4_b32(row_addr + cutlass.Int64(p0) * cutlass.Int64(4))
+            if ok1:
+                b0, b1, b2, b3 = load_global_v4_b32(row_addr + cutlass.Int64(p1) * cutlass.Int64(4))
+            if ok0:
+                for aw in (a0, a1, a2, a3):
+                    v = -bits_f32(cutlass.Uint32(aw))
+                    if finite(v):
+                        fin = fin + 1
+                        bi = ieee_bin12(rank_key(v))
+                        red_add_shared_u32(hist + (bi >> 1) * 4, select_i32((bi & 1) != 0, Int32(0x10000), Int32(1)))
+            elif p0 < n:
+                for u_i in cutlass.range_constexpr(4):
+                    if p0 + u_i < n:
+                        v = load_value(mVal, row, lo + p0 + u_i, src)
+                        if finite(v):
+                            fin = fin + 1
+                            bi = ieee_bin12(rank_key(v))
+                            red_add_shared_u32(hist + (bi >> 1) * 4, select_i32((bi & 1) != 0, Int32(0x10000), Int32(1)))
+            if ok1:
+                for bw in (b0, b1, b2, b3):
+                    v = -bits_f32(cutlass.Uint32(bw))
+                    if finite(v):
+                        fin = fin + 1
+                        bi = ieee_bin12(rank_key(v))
+                        red_add_shared_u32(hist + (bi >> 1) * 4, select_i32((bi & 1) != 0, Int32(0x10000), Int32(1)))
+            elif p1 < n:
+                for u_i in cutlass.range_constexpr(4):
+                    if p1 + u_i < n:
+                        v = load_value(mVal, row, lo + p1 + u_i, src)
+                        if finite(v):
+                            fin = fin + 1
+                            bi = ieee_bin12(rank_key(v))
+                            red_add_shared_u32(hist + (bi >> 1) * 4, select_i32((bi & 1) != 0, Int32(0x10000), Int32(1)))
+
+        total = block_sum_i32(fin, sScan, tid)
+        if total <= K:
+            need_fb = cutlass.Boolean(True)
+        else:
+            pivot_bin, count_above, pivot_cnt, _ = self._scan_hist12(hist, sScan, sState, tid, lane, warp, K)
+            rk_hi = cutlass.Uint32(HIST12_BINS - 1 - pivot_bin) << cutlass.Uint32(20)
+            rk_lo_incl = rk_hi | cutlass.Uint32(0x000FFFFF)
+            if pivot_cnt > Int32(TIE_CAP):
+                for u in cutlass.range_constexpr(HIST12_WORDS // (THREADS * 4)):
+                    store_shared_v4_b32(hist + (tid + u * THREADS) * 16, Int32(0), Int32(0), Int32(0), Int32(0))
+                cute.arch.sync_threads()
+                for base in cutlass.range(0, n, THREADS * 8, unroll=1):
+                    p0 = base + tid * 4
+                    p1 = p0 + THREADS * 4
+                    ok0 = aligned16 & (p0 + Int32(4) <= n)
+                    ok1 = aligned16 & (p1 + Int32(4) <= n)
+                    a0, a1, a2, a3 = Int32(0), Int32(0), Int32(0), Int32(0)
+                    b0, b1, b2, b3 = Int32(0), Int32(0), Int32(0), Int32(0)
+                    if ok0:
+                        a0, a1, a2, a3 = load_global_v4_b32(row_addr + cutlass.Int64(p0) * cutlass.Int64(4))
+                    if ok1:
+                        b0, b1, b2, b3 = load_global_v4_b32(row_addr + cutlass.Int64(p1) * cutlass.Int64(4))
+                    if ok0:
+                        for aw in (a0, a1, a2, a3):
+                            v = -bits_f32(cutlass.Uint32(aw))
+                            if finite(v):
+                                rk = rank_key(v)
+                                if (rk >= rk_hi) & (rk <= rk_lo_incl):
+                                    sb = ieee_sub12(rk)
+                                    red_add_shared_u32(hist + (sb >> 1) * 4, select_i32((sb & 1) != 0, Int32(0x10000), Int32(1)))
+                    elif p0 < n:
+                        for u_i in cutlass.range_constexpr(4):
+                            if p0 + u_i < n:
+                                v = load_value(mVal, row, lo + p0 + u_i, src)
+                                if finite(v):
+                                    rk = rank_key(v)
+                                    if (rk >= rk_hi) & (rk <= rk_lo_incl):
+                                        sb = ieee_sub12(rk)
+                                        red_add_shared_u32(hist + (sb >> 1) * 4, select_i32((sb & 1) != 0, Int32(0x10000), Int32(1)))
+                    if ok1:
+                        for bw in (b0, b1, b2, b3):
+                            v = -bits_f32(cutlass.Uint32(bw))
+                            if finite(v):
+                                rk = rank_key(v)
+                                if (rk >= rk_hi) & (rk <= rk_lo_incl):
+                                    sb = ieee_sub12(rk)
+                                    red_add_shared_u32(hist + (sb >> 1) * 4, select_i32((sb & 1) != 0, Int32(0x10000), Int32(1)))
+                    elif p1 < n:
+                        for u_i in cutlass.range_constexpr(4):
+                            if p1 + u_i < n:
+                                v = load_value(mVal, row, lo + p1 + u_i, src)
+                                if finite(v):
+                                    rk = rank_key(v)
+                                    if (rk >= rk_hi) & (rk <= rk_lo_incl):
+                                        sb = ieee_sub12(rk)
+                                        red_add_shared_u32(hist + (sb >> 1) * 4, select_i32((sb & 1) != 0, Int32(0x10000), Int32(1)))
+                cute.arch.sync_threads()
+                sub_piv, sub_above, sub_cnt, _ = self._scan_hist12(hist, sScan, sState, tid, lane, warp, Int32(K) - count_above)
+                if sub_cnt > Int32(TIE_CAP):
+                    need_fb = cutlass.Boolean(True)
+                else:
+                    rk_hi = rk_hi + (cutlass.Uint32(HIST12_BINS - 1 - sub_piv) << cutlass.Uint32(8))
+                    rk_lo_incl = rk_hi | cutlass.Uint32(0x000000FF)
+                    count_above = count_above + sub_above
+                    pivot_cnt = sub_cnt
+
+            if not need_fb:
+                if tid == 0:
+                    sState[3] = Int32(0)  # sKey cursor
+                    sState[6] = Int32(0)  # sTie cursor
+                cute.arch.sync_threads()
+                for base in cutlass.range(0, n, THREADS * 4, unroll=1):
+                    p0 = base + tid * 4
+                    ok0 = aligned16 & (p0 + Int32(4) <= n)
+                    v0, v1, v2, v3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+                    if ok0:
+                        a0, a1, a2, a3 = load_global_v4_b32(row_addr + cutlass.Int64(p0) * cutlass.Int64(4))
+                        v0 = -bits_f32(cutlass.Uint32(a0))
+                        v1 = -bits_f32(cutlass.Uint32(a1))
+                        v2 = -bits_f32(cutlass.Uint32(a2))
+                        v3 = -bits_f32(cutlass.Uint32(a3))
+                    elif p0 < n:
+                        if p0 + Int32(0) < n:
+                            v0 = load_value(mVal, row, lo + p0 + Int32(0), src)
+                        if p0 + Int32(1) < n:
+                            v1 = load_value(mVal, row, lo + p0 + Int32(1), src)
+                        if p0 + Int32(2) < n:
+                            v2 = load_value(mVal, row, lo + p0 + Int32(2), src)
+                        if p0 + Int32(3) < n:
+                            v3 = load_value(mVal, row, lo + p0 + Int32(3), src)
+                    for u_i, v_u in ((0, v0), (1, v1), (2, v2), (3, v3)):
+                        col = p0 + Int32(u_i)
+                        is_v = (col < n) & finite(v_u)
+                        rk = rank_key(v_u)
+                        is_gt = is_v & (rk < rk_hi)
+                        is_eq = is_v & (rk >= rk_hi) & (rk <= rk_lo_incl)
+                        bg = cutlass.Uint32(cute.arch.vote_ballot_sync(is_gt))
+                        be = cutlass.Uint32(cute.arch.vote_ballot_sync(is_eq))
+                        if bg != cutlass.Uint32(0):
+                            gb = Int32(0)
+                            if lane == 0:
+                                gb = atomic_add_shared_u32(state + 3 * 4, Int32(cute.arch.popc(bg)))
+                            gb = cute.arch.shuffle_sync(gb, 0)
+                            if is_gt:
+                                sl = gb + Int32(cute.arch.popc(bg & lt_mask))
+                                if sl < count_above:
+                                    ix = load_index(mIdx, row, lo + col, src)
+                                    sKey[sl] = order_key(v_u, ix)
+                                    if ix >= 0:
+                                        valid = valid + 1
+                        if be != cutlass.Uint32(0):
+                            eb = Int32(0)
+                            if lane == 0:
+                                eb = atomic_add_shared_u32(state + 6 * 4, Int32(cute.arch.popc(be)))
+                            eb = cute.arch.shuffle_sync(eb, 0)
+                            if is_eq:
+                                sl = eb + Int32(cute.arch.popc(be & lt_mask))
+                                if sl < pivot_cnt:
+                                    sTie[sl] = order_key(v_u, load_index(mIdx, row, lo + col, src))
+                cute.arch.sync_threads()
+                my_tie = _u64_max()
+                if tid < pivot_cnt:
+                    my_tie = sTie[tid]
+                quota = Int32(K) - count_above
+                valid = self._rank_ties(sTie, sKey, my_tie, pivot_cnt, count_above, quota, valid, tid, lane, warp)
+                valid = block_sum_i32(valid, sScan, tid)
+                written = Int32(K)
+                done = self._finalize_fast(
+                    sKey, sPlace, sCount, sState, state, mIndices, mScores, out_row, count_above,
+                    cutlass.Boolean(False), cutlass.Boolean(False), place_off, tid, K, items,
+                )
+        return need_fb, valid, written, done
+
+    @cute.jit
     def _finish_hist12(
         self, n, row, lo, out_row, thr, base_bits, worst, inv_span,
         mIdx, mIndices, mScores, sVal, sVal_addr, sKey, sPlace, sCount, hist, sIds, sTie, sTiePos,
@@ -499,6 +718,22 @@ class Select:
                                 elif u >= u_lo:
                                     eq_mask = eq_mask | bit
             else:
+                neg_inv = -inv_span
+                bias = -mul_rn(worst, inv_span)
+                # Conservative 1-FSETP bounds on v = -score around pivot_bin so ~99.9% of elements skip
+                # fast_bin12_neg_fma (FMA + F2I + clamp) with zero false rejects or false accepts.
+                slack = fmax(Float32(2.0), mul_rn(abs_f32(bias), Float32(2.0**-21)))
+                piv_f = i32_to_f32_rn(pivot_bin)
+                v_cut = Float32(float("inf"))
+                if pivot_bin > Int32(0):
+                    cand_cut = div_rn(sub_rn(bias, sub_rn(piv_f, slack)), inv_span)
+                    if finite(cand_cut):
+                        v_cut = cand_cut
+                v_gt_cut = Float32(float("-inf"))
+                if pivot_bin < Int32(HIST12_BINS - 1):
+                    cand_gt = div_rn(sub_rn(bias, add_rn(piv_f, slack)), inv_span)
+                    if finite(cand_gt):
+                        v_gt_cut = cand_gt
                 for g in cutlass.range_constexpr(FAST_MAX // (THREADS * 4)):
                     pos0 = g * (THREADS * 4) + tid * 4
                     if pos0 < n:
@@ -510,13 +745,18 @@ class Select:
                             bits_f32(cutlass.Uint32(w3)),
                         )
                         for u in cutlass.range_constexpr(4):
-                            if (pos0 + u < n) & finite(vs[u]):
-                                bu = fast_bin12(-vs[u], worst, inv_span)
-                                bit = cutlass.Uint32(1) << cutlass.Uint32(4 * g + u)
-                                if bu > pivot_bin:
-                                    gt_mask = gt_mask | bit
-                                elif bu == pivot_bin:
-                                    eq_mask = eq_mask | bit
+                            v_u = vs[u]
+                            if (pos0 + u < n) & (v_u <= v_cut):
+                                if finite(v_u):
+                                    bit = cutlass.Uint32(1) << cutlass.Uint32(4 * g + u)
+                                    if v_u < v_gt_cut:
+                                        gt_mask = gt_mask | bit
+                                    else:
+                                        bu = fast_bin12_neg_fma(v_u, neg_inv, bias)
+                                        if bu > pivot_bin:
+                                            gt_mask = gt_mask | bit
+                                        elif bu == pivot_bin:
+                                            eq_mask = eq_mask | bit
 
             self._compact_masks(gt_mask, eq_mask, state, sIds, sTiePos, tid, lane, count_above)
 
@@ -559,7 +799,7 @@ class Select:
                         if cutlass.const_expr(self.has_gate):
                             b_i = f32log_bin12(f32_bits(sub_rn(-vs[i], thr)), base_bits)
                         else:
-                            b_i = fast_bin12(-vs[i], worst, inv_span)
+                            b_i = fast_bin12_neg_fma(vs[i], -inv_span, -mul_rn(worst, inv_span))
                         old = atomic_add_shared_u32(
                             hist + (b_i >> 1) * 4,
                             select_i32((b_i & 1) != 0, Int32(0x10000), Int32(1)),
@@ -599,14 +839,14 @@ class Select:
         src = self.source
         items = (K + THREADS - 1) // THREADS
         split_u64 = (K * 3 + 3) // 4 * 2  # in Uint64 units (>= K + K/2, 16-byte aligned)
-        arena_u64 = max(FAST_MAX // 2, split_u64 + THREADS)
+        arena_u64 = max(self.fast_max // 2, split_u64 + THREADS)
         place_off = K * 2  # Int32 offset inside sArena (right after sKey[0..K-1])
         ids_u16 = ((max(K, TIE_CAP * 4) + 3) // 4) * 4  # >= K Uint16s and >= TIE_CAP Uint64s (4 KB at K<=2048)
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         lane = tid % 32
         warp = tid // 32
-        lt_mask = (cutlass.Uint32(1) << cutlass.Uint32(lane)) - cutlass.Uint32(1)
+        lt_mask = lanemask_lt()
 
         smem = utils.SmemAllocator()
         # Main reusable SMEM arena (~32 KB at K=2048): sVal[8192 f32] in Phase 1, then sKey/sPlace/sSplit in Phase 2.
@@ -657,7 +897,7 @@ class Select:
             out_row = target
 
         if active:
-            need_fallback = n > Int32(FAST_MAX)
+            need_fallback = n > Int32(self.fast_max)
             done_sorted = cutlass.Boolean(False)
             done_written = cutlass.Boolean(False)
             valid = Int32(0)
@@ -843,22 +1083,27 @@ class Select:
                     fin = Int32(0)
                     lo_s = Float32(float("inf"))
                     hi_s = Float32(float("-inf"))
-                    for base in cutlass.range(0, n, THREADS * 4, unroll=1):
-                        pos0 = base + tid * 4
-                        if aligned16 & (pos0 + Int32(4) <= n):
-                            w0, w1, w2, w3 = load_global_v4_b32(row_addr + cutlass.Int64(pos0) * cutlass.Int64(4))
-                            v0 = bits_f32(cutlass.Uint32(w0))
-                            v1 = bits_f32(cutlass.Uint32(w1))
-                            v2 = bits_f32(cutlass.Uint32(w2))
-                            v3 = bits_f32(cutlass.Uint32(w3))
+                    for base in cutlass.range(0, n, THREADS * 8, unroll=1):
+                        p0 = base + tid * 4
+                        p1 = p0 + THREADS * 4
+                        ok0 = aligned16 & (p0 + Int32(4) <= n)
+                        ok1 = aligned16 & (p1 + Int32(4) <= n)
+                        a0, a1, a2, a3 = Int32(0), Int32(0), Int32(0), Int32(0)
+                        b0, b1, b2, b3 = Int32(0), Int32(0), Int32(0), Int32(0)
+                        if ok0:
+                            a0, a1, a2, a3 = load_global_v4_b32(row_addr + cutlass.Int64(p0) * cutlass.Int64(4))
+                        if ok1:
+                            b0, b1, b2, b3 = load_global_v4_b32(row_addr + cutlass.Int64(p1) * cutlass.Int64(4))
+                        if ok0:
+                            v0, v1, v2, v3 = (
+                                bits_f32(cutlass.Uint32(a0)), bits_f32(cutlass.Uint32(a1)),
+                                bits_f32(cutlass.Uint32(a2)), bits_f32(cutlass.Uint32(a3)),
+                            )
                             if cutlass.const_expr(src != CANDIDATES):
                                 v0, v1, v2, v3 = -v0, -v1, -v2, -v3
                             store_shared_v4_b32(
-                                sVal_addr + pos0 * 4,
-                                Int32(f32_bits(v0)),
-                                Int32(f32_bits(v1)),
-                                Int32(f32_bits(v2)),
-                                Int32(f32_bits(v3)),
+                                sVal_addr + p0 * 4,
+                                Int32(f32_bits(v0)), Int32(f32_bits(v1)), Int32(f32_bits(v2)), Int32(f32_bits(v3)),
                             )
                             for v in (v0, v1, v2, v3):
                                 if finite(v):
@@ -866,9 +1111,37 @@ class Select:
                                     s = -v
                                     lo_s = fmin(lo_s, s)
                                     hi_s = fmax(hi_s, s)
-                        elif pos0 < n:
+                        elif p0 < n:
                             for u in cutlass.range_constexpr(4):
-                                pos = pos0 + u
+                                pos = p0 + u
+                                if pos < n:
+                                    v = load_value(mVal, row, lo + pos, src)
+                                    sVal[pos] = v
+                                    if finite(v):
+                                        fin = fin + 1
+                                        s = -v
+                                        lo_s = fmin(lo_s, s)
+                                        hi_s = fmax(hi_s, s)
+                        if ok1:
+                            v0, v1, v2, v3 = (
+                                bits_f32(cutlass.Uint32(b0)), bits_f32(cutlass.Uint32(b1)),
+                                bits_f32(cutlass.Uint32(b2)), bits_f32(cutlass.Uint32(b3)),
+                            )
+                            if cutlass.const_expr(src != CANDIDATES):
+                                v0, v1, v2, v3 = -v0, -v1, -v2, -v3
+                            store_shared_v4_b32(
+                                sVal_addr + p1 * 4,
+                                Int32(f32_bits(v0)), Int32(f32_bits(v1)), Int32(f32_bits(v2)), Int32(f32_bits(v3)),
+                            )
+                            for v in (v0, v1, v2, v3):
+                                if finite(v):
+                                    fin = fin + 1
+                                    s = -v
+                                    lo_s = fmin(lo_s, s)
+                                    hi_s = fmax(hi_s, s)
+                        elif p1 < n:
+                            for u in cutlass.range_constexpr(4):
+                                pos = p1 + u
                                 if pos < n:
                                     v = load_value(mVal, row, lo + pos, src)
                                     sVal[pos] = v
@@ -952,9 +1225,20 @@ class Select:
                         if not can_hist:
                             need_fallback = cutlass.Boolean(True)
                         else:
+                            all_fin = total == n
+                            neg_inv = -inv_span
+                            bias = -mul_rn(worst, inv_span)
                             for base in cutlass.range(0, n, THREADS * 4, unroll=1):
                                 pos0 = base + tid * 4
-                                if pos0 < n:
+                                if all_fin & (pos0 + Int32(4) <= n):
+                                    w0, w1, w2, w3 = load_shared_v4_b32(sVal_addr + pos0 * 4)
+                                    for aw in (w0, w1, w2, w3):
+                                        b = fast_bin12_neg_fma(bits_f32(cutlass.Uint32(aw)), neg_inv, bias)
+                                        red_add_shared_u32(
+                                            hist + (b >> 1) * 4,
+                                            select_i32((b & 1) != 0, Int32(0x10000), Int32(1)),
+                                        )
+                                elif pos0 < n:
                                     w0, w1, w2, w3 = load_shared_v4_b32(sVal_addr + pos0 * 4)
                                     vs = (
                                         bits_f32(cutlass.Uint32(w0)),
@@ -964,7 +1248,7 @@ class Select:
                                     )
                                     for u in cutlass.range_constexpr(4):
                                         if (pos0 + u < n) & finite(vs[u]):
-                                            b = fast_bin12(-vs[u], worst, inv_span)
+                                            b = fast_bin12_neg_fma(vs[u], neg_inv, bias)
                                             red_add_shared_u32(
                                                 hist + (b >> 1) * 4,
                                                 select_i32((b & 1) != 0, Int32(0x10000), Int32(1)),
@@ -976,6 +1260,15 @@ class Select:
                                 sTiePos, sScan, sState, state, tid, lane, warp, K, items, place_off, src,
                             )
                             done_written = done_sorted
+
+            # Streaming 1-pass IEEE-12 fast path for STAGED rows with fast_max < n <= 32768 (e.g., 1M x 64 ds=31).
+            if cutlass.const_expr(src == STAGED):
+                if need_fallback & (n <= Int32(32768)):
+                    need_fallback, valid, written, done_sorted = self._stream_ieee12_staged(
+                        n, row, lo, out_row, mVal, mIdx, mIndices, mScores, sKey, sPlace, sCount, hist, sTie,
+                        sScan, sState, state, tid, lane, warp, lt_mask, K, items, place_off, src,
+                    )
+                    done_written = done_sorted
 
             # ----------------------------------------------------------------------------------------------------
             # Exact 4-pass radix fallback (n > FAST_MAX, non-finite/sub-gate, zero/inf span, or >256 pivot ties).

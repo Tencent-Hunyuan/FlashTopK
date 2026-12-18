@@ -19,7 +19,7 @@ FlashTopK runs on NVIDIA Hopper (SM90) and Blackwell (SM100) GPUs, with FP8 or B
 
 ## Models
 
-FlashTopK takes indexers with 32 heads of dimension 128 and a ReLU per head; `topk` can be up to 4096.
+FlashTopK takes indexers of 32 heads × 128 (token-level DSA) or 4 heads × 128 (block-level QSA, BF16 or unscaled/scaled FP8, optional per-head weights and `score_divisor`) with a ReLU per head; `topk` can be up to 4096.
 
 | model | indexer heads × head dim | supported |
 |---|---|:---:|
@@ -27,6 +27,7 @@ FlashTopK takes indexers with 32 heads of dimension 128 and a ReLU per head; `to
 | [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2) | 32 × 128 | ✅ |
 | [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3), [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | 32 × 128 | ✅ |
 | [Hy4-preview](https://huggingface.co/tencent/Hy4-preview) | 32 × 128 | ✅ |
+| [Qwen3.8-Flash-Next](https://arxiv.org/abs/2608.30320) (QSA) | 4 × 128 | ✅ |
 | [DeepSeek-V3.2](https://huggingface.co/deepseek-ai/DeepSeek-V3.2), [DeepSeek-V3.2-Exp](https://huggingface.co/deepseek-ai/DeepSeek-V3.2-Exp) | 64 × 128 | ❌ |
 
 ## How a GPU is matched
