@@ -240,11 +240,56 @@ def pick_qsa_sm90_config(num_q: int, seq_len_kv: int, bf16: bool, dense: bool, d
         return int(env_bq)
     if dense and num_q <= 64:
         return 32
-    if sm_count(device_index) <= 84 and num_q <= 4096:
+    if sm_count(device_index) <= 84 and num_q <= 4096 and (not dense or num_q <= 256 or seq_len_kv <= 4096):
         return 32
-    if num_q >= 16384 and not bf16:
+    if not dense and num_q >= 16384 and not bf16:
         return 128
     return QSA_BLOCK_Q
+
+
+def qsa_sm90_dense_kv_splits(num_q: int, seq_len_kv: int, sm: int, next_n: int = QSA_BLOCK_Q,
+                             block_kv: int = 64) -> int:
+    """KV splits for SM90 QSA dense scans (zero global atomics): also splits partial tail waves when KV is long
+    enough to amortize Q loads (at least 32 KV blocks per split)."""
+    total_kv_blocks = math.ceil(seq_len_kv / block_kv)
+    num_q_blocks = math.ceil(num_q / next_n)
+    if num_q_blocks < sm:
+        return scan_kv_splits(num_q, seq_len_kv, sm, next_n=next_n, block_kv=block_kv)
+    best_splits = 1
+    best = num_q_blocks / (math.ceil(num_q_blocks / sm) * sm)
+    for s in (2, 3, 4):
+        if total_kv_blocks < 32 * s or num_q_blocks * s > 8 * sm:
+            break
+        ctas = num_q_blocks * s
+        eff = ctas / (math.ceil(ctas / sm) * sm)
+        if eff > best + 0.05:
+            best, best_splits = eff, s
+    return best_splits
+
+
+def qsa_sm90_dense_chunk_rows(num_q: int, seq_len_kv: int, arena_elements: int, sm: int,
+                              block_q: int = QSA_BLOCK_Q) -> int:
+    """Bounded, SM-wave-aligned row chunk size for SM90 QSA tiled direct dense scan + select."""
+    max_rows = min(num_q, arena_elements // max(seq_len_kv, 1))
+    if max_rows >= num_q:
+        return num_q
+    max_tiles = max_rows // block_q
+    if max_tiles <= 0:
+        return max_rows
+    min_tiles = max(1, (max_tiles + 1) // 2)
+    best_tiles = 0
+    if max_tiles >= sm:
+        cand = (max_tiles // sm) * sm
+        if cand >= min_tiles:
+            best_tiles = cand
+    if best_tiles == 0:
+        for d in (2, 3, 4):
+            if sm % d == 0:
+                cand = sm // d
+                if min_tiles <= cand <= max_tiles:
+                    best_tiles = cand
+                    break
+    return (best_tiles if best_tiles > 0 else max_tiles) * block_q
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -530,15 +575,75 @@ def _qsa_scan_sm90(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_buck
     has_scales = (not bf16) and (kv_scales is not None)
     has_weights = weights is not None
     has_divisor = score_divisor != 1.0
-    block_q = pick_qsa_sm90_config(num_q, seq_len_kv, bf16, dense, q.device.index)
-    num_splits = scan_kv_splits(num_q, seq_len_kv, sm_count(q.device.index), next_n=block_q, block_kv=64)
+    dev_idx = q.device.index
+    sm = sm_count(dev_idx)
+    block_q = pick_qsa_sm90_config(num_q, seq_len_kv, bf16, dense, dev_idx)
+    if dense:
+        num_splits = qsa_sm90_dense_kv_splits(num_q, seq_len_kv, sm, next_n=block_q, block_kv=64)
+    else:
+        num_splits = scan_kv_splits(num_q, seq_len_kv, sm, next_n=block_q, block_kv=64)
     single_split = num_splits == 1 and not dense
-    scales = padded_scales(kv_scales) if has_scales else _ones(q.device.index, 4)
-    w_arg = weights if has_weights else _dummy_qsa_weights(q.device.index)
+    scales = padded_scales(kv_scales) if has_scales else _ones(dev_idx, 4)
+    w_arg = weights if has_weights else _dummy_qsa_weights(dev_idx)
     _compile_qsa_scan_sm90(block_q, single_split, bf16, has_scales, dense, has_weights, has_divisor)(
         as_operand(kv), as_operand(q).view(num_q * QSA_HEADS, HEAD_DIM, 1), w_arg, scales, ks, ke, origin,
         inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, 1.0 / score_divisor,
     )
+
+
+def qsa_sm90_scan_select_dense_tiled(
+    q, kv, kv_scales, weights, ks, ke, arena, row_ids, scratch, scores, indices,
+    *, write_scores: bool = True, score_divisor: float = 1.0,
+) -> None:
+    """Bounded row-tiled direct WGMMA dense scan + exact dense select for SM90 4-head QSA, reusing `arena`."""
+    num_q, seq_len_kv = q.shape[0], kv.shape[0]
+    dev_idx = q.device.index
+    sm = sm_count(dev_idx)
+    bf16 = q.dtype == torch.bfloat16
+    has_scales = (not bf16) and (kv_scales is not None)
+    has_weights = weights is not None
+    has_divisor = score_divisor != 1.0
+    inv_div = 1.0 / score_divisor
+    base_bq = pick_qsa_sm90_config(num_q, seq_len_kv, bf16, True, dev_idx)
+    chunk = qsa_sm90_dense_chunk_rows(num_q, seq_len_kv, arena.numel(), sm, block_q=base_bq)
+    kv_op = as_operand(kv)
+    q_op = as_operand(q)
+    scales = padded_scales(kv_scales) if has_scales else _ones(dev_idx, 4)
+    w_default = _dummy_qsa_weights(dev_idx)
+    arena_i = arena.view(torch.int32)
+    scratch_f = scratch.view(torch.float32)
+    ks_f = ks.view(torch.float32)
+    sel_fn = _compile_select(scores.shape[1], DENSE, write_scores, False)
+    u_health, u_bad = _unused_health(dev_idx)
+    cached_rows = -1
+    scan_fn = None
+    num_splits = 1
+    for off in range(0, num_q, chunk):
+        rows = min(chunk, num_q - off)
+        end = off + rows
+        if rows != cached_rows:
+            bq = pick_qsa_sm90_config(rows, seq_len_kv, bf16, True, dev_idx)
+            num_splits = qsa_sm90_dense_kv_splits(rows, seq_len_kv, sm, next_n=bq, block_kv=64)
+            scan_fn = _compile_qsa_scan_sm90(bq, False, bf16, has_scales, True, has_weights, has_divisor)
+            cached_rows = rows
+        n_el = rows * seq_len_kv
+        dense_f = arena[:n_el].view(rows, seq_len_kv)
+        dense_i = arena_i[:n_el].view(rows, seq_len_kv)
+        ks_p = ks[off:end]
+        ke_p = ke[off:end]
+        map_p = row_ids[off:end]
+        ks_pf = ks_f[off:end]
+        gate_f = scratch_f[:rows]
+        gate_i = scratch[:rows]
+        w_p = weights[off:end] if has_weights else w_default
+        scan_fn(
+            kv_op, q_op[off:end].view(rows * QSA_HEADS, HEAD_DIM, 1), w_p, scales, ks_p, ke_p,
+            gate_f, gate_f, gate_i, dense_f, dense_i, gate_i, rows, seq_len_kv, num_splits, inv_div,
+        )
+        sel_fn(
+            dense_f, dense_i, ks_p, ks_p, ke_p, map_p, ks_pf, ks_pf, ks_p,
+            scores, indices, u_health, u_bad, rows, 1, 0,
+        )
 
 
 @functools.cache

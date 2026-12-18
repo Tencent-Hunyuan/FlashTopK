@@ -152,14 +152,30 @@ class QsaScanSm90:
         S, block_q = self.num_stages, self.block_q
         query_start = (gdimx - 1 - bidx) * block_q
 
-        total_blocks = (seq_len_kv + BLOCK_KV - 1) // BLOCK_KV
-        blocks_per_split = (total_blocks + num_splits - 1) // num_splits
-        split_lo = bidy * blocks_per_split * BLOCK_KV
-        split_hi = min((bidy + 1) * blocks_per_split * BLOCK_KV, seq_len_kv)
-
         lane = cute.arch.lane_idx()
+        rows_per_lane = block_q // 32
+        u_lo, u_hi = seq_len_kv, Int32(0)
+        for k in cutlass.range_constexpr(rows_per_lane):
+            r = query_start + k * 32 + lane
+            if r < num_q:
+                rs = min(max(mRowStart[r], Int32(0)), seq_len_kv)
+                re = min(max(mRowEnd[r], Int32(0)), seq_len_kv)
+                if re > rs:
+                    u_lo, u_hi = min(u_lo, rs), max(u_hi, re)
+        union_lo = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(u_lo, "min"))
+        union_hi = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(u_hi, "max"))
+
+        split_lo, split_hi = Int32(0), seq_len_kv
+        if cutlass.const_expr(not self.single_split):
+            if (num_splits > Int32(1)) & (union_hi > union_lo):
+                u_lo_b = union_lo // BLOCK_KV
+                u_hi_b = (union_hi + BLOCK_KV - 1) // BLOCK_KV
+                blks_per_split = (u_hi_b - u_lo_b + num_splits - 1) // num_splits
+                split_lo = min((u_lo_b + bidy * blks_per_split) * BLOCK_KV, seq_len_kv)
+                split_hi = min((u_lo_b + (bidy + 1) * blks_per_split) * BLOCK_KV, seq_len_kv)
+
         r_lo, r_hi, c_lo, c_hi = seq_len_kv, Int32(0), Int32(0), seq_len_kv
-        for k in cutlass.range_constexpr(block_q // 32):
+        for k in cutlass.range_constexpr(rows_per_lane):
             r = query_start + k * 32 + lane
             rs, re = seq_len_kv, Int32(0)
             if r < num_q:
@@ -377,9 +393,11 @@ class QsaScanSm90:
         """Emit dense scores or sparse hits of one Q pass while the next WGMMA executes on Tensor Cores."""
         if cutlass.const_expr(self.dense):
             key_bytes = cutlass.Int64(my_key) * cutlass.Int64(4)
+            dense_base = tile_val_base + cutlass.Int64(pass_base + row_parity) * val_row_bytes + key_bytes
+            dense_step = val_row_bytes + val_row_bytes
             for i in cutlass.range_constexpr(self.n_groups):
                 rl = pass_base + 2 * i + row_parity
-                addr = tile_val_base + cutlass.Int64(rl) * val_row_bytes + key_bytes
+                addr = dense_base + cutlass.Int64(i) * dense_step
                 if interior:
                     store_global_b32(addr, fp32_to_i32_bits(raws[i]))
                 else:
@@ -543,6 +561,8 @@ class QsaScanSm90:
 
                     pass_base = qp * self.pass_rows
                     key_bytes = cutlass.Int64(my_key) * cutlass.Int64(4)
+                    dense_base = tile_val_base + cutlass.Int64(pass_base + row_parity) * val_row_bytes + key_bytes
+                    dense_step = val_row_bytes + val_row_bytes
                     for i in cutlass.range_constexpr(self.n_groups):
                         rl = pass_base + 2 * i + row_parity
                         a0, a1 = fmax(acc[4 * i], zero_f), fmax(acc[4 * i + 1], zero_f)
@@ -559,7 +579,7 @@ class QsaScanSm90:
                             raw = mul_rn(raw, scale_mul)
 
                         if cutlass.const_expr(self.dense):
-                            addr = tile_val_base + cutlass.Int64(rl) * val_row_bytes + key_bytes
+                            addr = dense_base + cutlass.Int64(i) * dense_step
                             if interior:
                                 store_global_b32(addr, fp32_to_i32_bits(raw))
                             else:

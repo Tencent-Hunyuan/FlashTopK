@@ -31,7 +31,7 @@ import torch
 
 from . import plan as planner
 from .kernels import launch
-from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, PRUNE_COLS_24, QSA_HEADS
+from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, PRUNE_COLS_24, QSA_BLOCK_Q, QSA_HEADS
 from .kernels.selection import H_CAND_MAX, HEALTH_WORDS, RECOVERY_ROWS
 from .recovery import Recovery, recovery_splits, recovery_stage_rows
 
@@ -63,6 +63,9 @@ QSA_MIN_SAMPLES = 2039
 QSA_KEYS_PER_SAMPLE = 64
 QSA_GATE_SLACK = 1.95
 QSA_K_MIN = 24
+# Mid-width SM90 QSA prefill ceiling (<= 128 Ki tokens at 4x block stride) for bounded row-tiled direct dense scan +
+# exact streaming select, reusing the existing arena and avoiding sample/calibration/recovery overhead past 8192 keys.
+QSA_SM90_DENSE_TILED_MAX_KEYS = 32768
 
 
 def sample_count(seq_len_kv: int, num_heads: int = NUM_HEADS) -> int:
@@ -507,6 +510,19 @@ class Selector:
                 else:
                     launch.select_dense(dense, ks, ke, row_ids, scores, indices, write_scores=self.return_scores)
                 return self._zero_health, False, None
+
+        # Mid-width SM90 QSA bounded row-tiled direct dense path (past 8192 keys up to 32768 keys / 128 Ki tokens):
+        # reuses the existing arena in SM-wave-aligned row chunks with direct WGMMA scan_dense + exact streaming
+        # select_dense, skipping sample, seed_prep, sparse gate emission, and recovery.
+        # Keep small-row extend on its existing path and preserve candidate recovery.
+        if (mode == "off" and self._is_qsa and self._arch == 9 and topk == 512
+                and num_q >= 1024 and DENSE_DIRECT_MAX_KEYS < seq_len_kv <= QSA_SM90_DENSE_TILED_MAX_KEYS
+                and arena.numel() // seq_len_kv >= QSA_BLOCK_Q):
+            launch.qsa_sm90_scan_select_dense_tiled(
+                q, kv, kv_scales, weights, ks, ke, arena, self._row_ids[:num_q], cand_cnt, scores, indices,
+                write_scores=self.return_scores, score_divisor=self.score_divisor,
+            )
+            return self._zero_health, False, None
 
         sample = arena[: num_q * width].view(num_q, width)
         cand_val = arena[: num_q * cap].view(num_q, cap)
