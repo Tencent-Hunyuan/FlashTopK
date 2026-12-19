@@ -47,4 +47,21 @@ The original PR and Hopper candidate passed their respective suites (216 passed 
 
 Outputs matched across 446,678 rows per pass, including graph replay. Five shape/mode combinations were over 1% slower in both passes. For example, FP8 256K × 256 eager was +1.85% and +2.01%. These comparisons do not establish a blanket performance pass.
 
-**Open item.** The paired sweep still encountered an illegal access entering 128K full prefill. Isolated guarded runs of that shape passed memcheck. The failure has not been attributed to either variant. Full-prefill cases are excluded from the table and need investigation before sign-off.
+The paired sweep hit an illegal access entering 128K full prefill. Isolated guarded runs of that shape passed memcheck. The table excludes full prefill.
+
+### Full-prefill recovery follow-up
+
+The first guard covered `_qsa_scan_sm100`. The whole-call loop in `Recovery.run` invokes the compiled scan directly, even when triage gives it empty windows. The dense kernel reads row bounds using `tile = num_tiles - 1 - blockIdx.x`, so extra x-blocks can read negative row indices. The [follow-up fix](https://github.com/xuqianmamba/FlashTopK/commit/51a96f7852d79b7359fb4dd28d6cdbbf5626a152) moves the dense restriction into the shared scheduler. This skips the hybrid tail search for dense scans and retains uniform KV splits on grid.y.
+
+The values below come from host dispatch with PyTorch meta tensors and simulated SM counts. Each row describes one full recovery batch within a 65,536-row selector chunk, with 4:1 compression and 64 query rows per tile.
+
+| Input | Rows per batch | Old grid.x (148 SMs) | Old grid.x (152 SMs) | Fixed grid.x (both) |
+|---:|---:|---:|---:|---:|
+| 128K | 16,384 | 580 | 568 | 256 |
+| 192K | 10,880 | 280 | 296 | 170 |
+
+Run `python -m pytest -q tests/test_qsa_schedule.py` from the repository root. All eight combinations of length, SM count and FP8/BF16 failed on the first guard and passed after the fix. The test also checks sparse scheduling and the 256-row remainder at 192K. Both SM100 commits (`ff8686b` followed by `51a96f7`) applied cleanly to the merged tree without the Hopper changes and passed the same tests.
+
+I also replayed the 80 non-full-prefill shapes above and 12 full-prefill cases (FP8 and BF16 at 128K, 192K, 256K, 512K, 768K and 1M) through host dispatch for each SM count. Of 5,520 dense launches, 104 had excess x-blocks before the change and zero did after it. All 296 sparse launch schedules stayed identical. The H20 suite finished with 249 passes, including the eight host tests, and six SM100 hardware skips.
+
+**Hardware validation pending.** The launch mismatch is reproducible on the host. Confirming whether it caused the paired CUDA error still requires a full-prefill rerun under Compute Sanitizer on SM100. No SM100 timings above include the recovery fix.
