@@ -11,9 +11,11 @@ from cutlass._mlir.dialects import arith, llvm, math
 from cutlass.cutlass_dsl import dsl_user_op
 
 NUM_HEADS = 32
+QSA_HEADS = 4
 HEAD_DIM = 128
 HEAD_DIM_K64 = 64
-NEXT_N = 8  # query rows of a scan tile
+NEXT_N = 8  # query rows of a DSA scan tile
+QSA_BLOCK_Q = 64  # default query rows of a QSA scan tile
 BLOCK_KV = 128  # keys of a KV block: KV splits and the pruning mask are counted in these
 PRUNE_BLOCK_Q = 16  # query rows of a row-split pruning tile (SM90, SM100 16-col, FP8 24-col & BF16 K=64 24-col)
 PRUNE_COLS = 16  # default columns of the pruning operand
@@ -139,6 +141,24 @@ def ctz_u32(x, *, loc=None, ip=None) -> Int32:
             [cutlass.Uint32(x).ir_value(loc=loc, ip=ip)],
             "{ .reg .b32 r; brev.b32 r, $1; clz.b32 $0, r; }",
             "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def lanemask_lt(*, loc=None, ip=None) -> cutlass.Uint32:
+    """Hardware %lanemask_lt special register: bitmask of lanes strictly less than lane_idx (1-cycle S2R)."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            cutlass.Uint32.mlir_type,
+            [],
+            "mov.u32 $0, %lanemask_lt;",
+            "=r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,

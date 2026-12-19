@@ -12,19 +12,23 @@ from .topk import select as _select
 
 
 @torch.library.custom_op("flashtopk::select", mutates_args=())
-def select(q: torch.Tensor, kv: torch.Tensor, weights: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor,
+def select(q: torch.Tensor, kv: torch.Tensor, weights: Optional[torch.Tensor], ks: torch.Tensor, ke: torch.Tensor,
            kv_scales: Optional[torch.Tensor], topk: int, pruning: Optional[str] = None,
-           chunk_size: Optional[int] = None, return_scores: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+           chunk_size: Optional[int] = None, return_scores: bool = False,
+           score_divisor: float = 1.0) -> Tuple[torch.Tensor, torch.Tensor]:
     """flashtopk.select as a custom op: (scores, indices [num_q, topk] int32), the scores [num_q, topk] float32 with
     return_scores and empty, [num_q, 0], without."""
     if return_scores:
-        return _select(q, kv, weights, ks, ke, kv_scales, topk, pruning, chunk_size=chunk_size, return_scores=True)
-    indices = _select(q, kv, weights, ks, ke, kv_scales, topk, pruning, chunk_size=chunk_size)
+        return _select(q, kv, weights, ks, ke, kv_scales, topk, pruning, chunk_size=chunk_size, return_scores=True,
+                       score_divisor=score_divisor)
+    indices = _select(q, kv, weights, ks, ke, kv_scales, topk, pruning, chunk_size=chunk_size,
+                      score_divisor=score_divisor)
     return q.new_empty(q.shape[0], 0, dtype=torch.float32), indices
 
 
 @select.register_fake
-def _(q, kv, weights, ks, ke, kv_scales, topk, pruning=None, chunk_size=None, return_scores=False):
+def _(q, kv, weights, ks, ke, kv_scales, topk, pruning=None, chunk_size=None, return_scores=False,
+      score_divisor=1.0):
     num_q = q.shape[0]
     return (q.new_empty(num_q, topk if return_scores else 0, dtype=torch.float32),
             q.new_empty(num_q, topk, dtype=torch.int32))

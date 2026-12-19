@@ -6,8 +6,8 @@ with the torch tensors themselves.
   * scan_dense: every score of a row's window written at its key (the shared sample, recovery);
   * prune_scan: the score upper bound's mask, then the refine of the keys it keeps (the scan's candidates);
 
-on SM100 (scan_sm100.py, prune_sm100.py, refine_sm100.py) or SM90 (the _sm90 files). Lengths are symbolic, so a
-variant compiles once per process.
+on SM100 (scan_sm100.py, qsa_scan_sm100.py, prune_sm100.py, refine_sm100.py) or SM90 (the _sm90 files). Lengths are
+symbolic, so a variant compiles once per process.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import contextlib
 import contextvars
 import functools
 import math
+import os
 from typing import Optional, Tuple
 
 import cutlass
@@ -32,24 +33,28 @@ from .common import (
     PRUNE_BLOCK_Q,
     PRUNE_COLS,
     PRUNE_COLS_24,
+    QSA_BLOCK_Q,
+    QSA_HEADS,
     REFINE_BLOCK_Q,
     SEG_COUNT,
     SEG_COUNT_LONG,
     prune_block_q,
 )
+from .plan_cute import COV_SPLIT_K, BasisCov64, BasisStiefel64
+from .plan_k128_sm100 import PlanK128Sm100
+from .plan_k64_sm100 import PlanK64Sm100
+from .plan_sm100 import ROWS as PLAN_ACTIVITY_ROWS, PlanHeadActivity
+from .prologue import EST_WORDS, PLAN_SAMPLES, Decide, DecideK64, SampleGather, SmemCholSolve64
 from .prune_sm100 import PruneSm100
 from .prune_sm90 import PruneSm90
+from .qsa_scan_sm100 import QsaScanSm100
+from .qsa_scan_sm90 import QsaScanSm90
 from .refine_sm100 import RefineSm100
 from .refine_sm100 import max_blocks as refine_max_blocks
 from .refine_sm90 import MAX_BLOCKS as REFINE_SM90_MAX_BLOCKS
 from .refine_sm90 import RefineSm90
 from .scan_sm100 import ScanSm100
 from .scan_sm90 import ScanSm90
-from .plan_cute import COV_SPLIT_K, BasisCov64, BasisStiefel64
-from .plan_k128_sm100 import PlanK128Sm100
-from .plan_k64_sm100 import PlanK64Sm100
-from .plan_sm100 import ROWS as PLAN_ACTIVITY_ROWS, PlanHeadActivity
-from .prologue import EST_WORDS, PLAN_SAMPLES, Decide, DecideK64, SampleGather, SmemCholSolve64
 from .seed_prep import SeedPrep
 from .selection import CANDIDATES, DENSE, HEALTH_WORDS, RECOVERY_ROWS, STAGED, Select
 from .triage import Triage
@@ -104,11 +109,12 @@ def plan_head_activity(q, keys, cols, ks, ke, rates, seg_masks, flag, num_rows, 
     )
 
 
-def scan_kv_splits(num_q: int, seq_len_kv: int, sm_count: int) -> int:
-    """One split once the 8-row tiles alone fill the GPU, else the fewest splits whose CTAs fill their last wave best
-    (within 5%), up to eight waves, never fewer than four 128-key blocks per split."""
-    total_kv_blocks = math.ceil(seq_len_kv / BLOCK_KV)
-    num_q_blocks = math.ceil(num_q / NEXT_N)
+def scan_kv_splits(num_q: int, seq_len_kv: int, sm_count: int, next_n: int = NEXT_N,
+                   block_kv: int = BLOCK_KV) -> int:
+    """One split once the query tiles alone fill the GPU, else the fewest splits whose CTAs fill their last wave best
+    (within 5%), up to eight waves, never fewer than four KV blocks per split."""
+    total_kv_blocks = math.ceil(seq_len_kv / block_kv)
+    num_q_blocks = math.ceil(num_q / next_n)
     if num_q_blocks >= sm_count:
         return 1
     max_useful = max(1, (total_kv_blocks + 3) // 4)
@@ -123,22 +129,21 @@ def scan_kv_splits(num_q: int, seq_len_kv: int, sm_count: int) -> int:
     return best_splits
 
 
-def pick_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int) -> Tuple[int, int, int]:
-    """Return ``(num_splits, full_tiles, tail_chunks)`` for ScanSm100.
+def pick_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int, next_n: int = NEXT_N) -> Tuple[int, int, int]:
+    """Return ``(num_splits, full_tiles, tail_chunks)`` for SM100 scans.
 
     When query tiles exceed one wave and leave a partial tail wave, keep full waves single-split
-    (register cursor, zero atomics) and split only the tail tiles across KV in ``tail_chunks``
+    (SMEM/register cursor, zero global atomics) and split only the tail tiles across KV in ``tail_chunks``
     pieces so the last wave fills the GPU. Otherwise fall back to uniform ``scan_kv_splits``.
     """
-    num_tiles = math.ceil(num_q / NEXT_N)
+    num_tiles = math.ceil(num_q / next_n)
     if num_tiles < sm_count:
-        return scan_kv_splits(num_q, seq_len_kv, sm_count), num_tiles, 1
+        return scan_kv_splits(num_q, seq_len_kv, sm_count, next_n=next_n), num_tiles, 1
     full_waves = num_tiles // sm_count
     tail = num_tiles % sm_count
     total_kv_blocks = math.ceil(seq_len_kv / BLOCK_KV)
     if tail == 0 or total_kv_blocks < 16:
         return 1, num_tiles, 1
-    # Double-buffered KV/Q loads keep per-piece startup overhead small.
     unit_overhead = 2.0 / total_kv_blocks
 
     def cost(c: int) -> float:
@@ -178,8 +183,13 @@ def sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.cache
+def arch_of(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
 def arch(t: torch.Tensor) -> int:
-    return torch.cuda.get_device_capability(t.device)[0]
+    return arch_of(t.device.index)
 
 
 @functools.cache
@@ -187,8 +197,13 @@ def _ones(device_index: int, n: int) -> torch.Tensor:
     return torch.ones(n, dtype=torch.float32, device=torch.device("cuda", device_index))
 
 
+@functools.cache
+def _dummy_qsa_weights(device_index: int) -> torch.Tensor:
+    return torch.ones((1, QSA_HEADS), dtype=torch.float32, device=torch.device("cuda", device_index))
+
+
 def unit_scales(kv: torch.Tensor) -> torch.Tensor:
-    """BF16 keys have no scale: ones (x * 1.0 is exact), in a buffer kept per device and grown in powers of two."""
+    """Unit scales (1.0) cached per device and grown in powers of two."""
     n = max(4096, 1 << (kv.shape[0] - 1).bit_length())
     return _ones(kv.device.index, n)
 
@@ -206,9 +221,46 @@ def as_operand(x: torch.Tensor) -> torch.Tensor:
     return x if x.dtype == torch.bfloat16 else x.view(torch.uint8)
 
 
-
 def _elem(bf16: bool):
     return cutlass.BFloat16 if bf16 else cutlass.Uint8
+
+
+def pick_qsa_sm100_block_q(num_q: int, bf16: bool, dense: bool) -> int:
+    """Return ``block_q`` in {32, 64} for QsaScanSm100."""
+    env_bq = os.environ.get("FLASHTOPK_QSA_BLOCK_Q")
+    if env_bq:
+        return int(env_bq)
+    if (dense and num_q <= 64) or (not dense and num_q <= 64):
+        return 32
+    if not dense and 2048 < num_q <= 4096:
+        return 32
+    return QSA_BLOCK_Q
+
+
+def qsa_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int, next_n: int) -> Tuple[int, int, int]:
+    """Schedule QSA CTAs to saturate one full GPU wave without tail-wave quantization."""
+    num_tiles = math.ceil(num_q / next_n)
+    if int(0.68 * sm_count) <= num_tiles <= sm_count:
+        return 1, num_tiles, 1
+    if num_tiles < sm_count:
+        max_useful = max(1, (math.ceil(seq_len_kv / BLOCK_KV) + 3) // 4)
+        splits = min(max_useful, max(1, sm_count // num_tiles))
+        return splits, num_tiles, 1
+    return pick_scan_schedule(num_q, seq_len_kv, sm_count, next_n=next_n)
+
+
+def pick_qsa_sm90_config(num_q: int, seq_len_kv: int, bf16: bool, dense: bool, device_index: int) -> int:
+    """Return ``block_q`` in {32, 64, 128} for QsaScanSm90 (adapts to H20 vs H800/H100)."""
+    env_bq = os.environ.get("FLASHTOPK_QSA_BLOCK_Q")
+    if env_bq:
+        return int(env_bq)
+    if dense and num_q <= 64:
+        return 32
+    if sm_count(device_index) <= 84 and num_q <= 4096:
+        return 32
+    if num_q >= 16384 and not bf16:
+        return 128
+    return QSA_BLOCK_Q
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -248,12 +300,64 @@ def _scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket,
                 dense: bool, q_operand=None):
     num_q, seq_len_kv = q.shape[0], kv.shape[0]
     num_splits, full_tiles, tail_chunks = pick_scan_schedule(num_q, seq_len_kv, sm_count(q.device.index))
-    bf16 = kv_scales is None
+    bf16 = q.dtype == torch.bfloat16
     scales = unit_scales(kv) if bf16 else padded_scales(kv_scales)
     single_split = num_splits == 1 and tail_chunks == 1 and not dense
     _compile_scan_sm100(single_split, bf16, dense)(
         as_operand(kv), as_operand(q).view(num_q * NUM_HEADS, HEAD_DIM, 1), weights, scales, ks, ke, origin,
         inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, full_tiles, tail_chunks,
+    )
+
+
+@functools.cache
+def _compile_qsa_scan_sm100(block_q: int, split_mode: int, bf16: bool, has_scales: bool, dense: bool,
+                            has_weights: bool, has_divisor: bool):
+    num_q, num_q_heads, w_rows, seq_len_kv, num_scales, cand_cap = (cute.sym_int() for _ in range(6))
+    elem = _elem(bf16)
+    return cute.compile(
+        QsaScanSm100(
+            block_q=block_q, split_mode=split_mode, bf16=bf16, has_scales=has_scales, dense=dense,
+            has_weights=has_weights, has_divisor=has_divisor,
+        ),
+        make_fake_tensor(elem, (seq_len_kv, HEAD_DIM), divisibility=16),
+        make_fake_tensor(elem, (num_q_heads, HEAD_DIM, 1), divisibility=16, leading_dim=1),
+        make_fake_tensor(Float32, (w_rows, QSA_HEADS), divisibility=4),
+        make_fake_tensor(Float32, (num_scales,), divisibility=4),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Float32, (num_q, cand_cap)),
+        make_fake_tensor(Int32, (num_q, cand_cap)),
+        make_fake_tensor(Int32, (num_q,)),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Float32(1.0),
+        _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+def _qsa_scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt,
+                    dense: bool, score_divisor: float = 1.0):
+    num_q, seq_len_kv = q.shape[0], kv.shape[0]
+    bf16 = q.dtype == torch.bfloat16
+    has_scales = (not bf16) and (kv_scales is not None)
+    has_weights = weights is not None
+    has_divisor = score_divisor != 1.0
+    block_q = pick_qsa_sm100_block_q(num_q, bf16, dense)
+    num_splits, full_tiles, tail_chunks = qsa_scan_schedule(num_q, seq_len_kv, sm_count(q.device.index), next_n=block_q)
+    split_mode = 1 if dense else (0 if (num_splits == 1 and tail_chunks == 1) else (1 if tail_chunks == 1 else 2))
+    scales = padded_scales(kv_scales) if has_scales else _ones(q.device.index, 4)
+    w_arg = weights if has_weights else _dummy_qsa_weights(q.device.index)
+    _compile_qsa_scan_sm100(block_q, split_mode, bf16, has_scales, dense, has_weights, has_divisor)(
+        as_operand(kv), as_operand(q).view(num_q * QSA_HEADS, HEAD_DIM, 1), w_arg, scales, ks, ke, origin,
+        inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, full_tiles, tail_chunks,
+        1.0 / score_divisor,
     )
 
 
@@ -347,7 +451,6 @@ def _compile_refine_sm100(bf16: bool, block_q: int = REFINE_BLOCK_Q):
 
 
 def _pruning_scales(kv, kv_scales, knsc):
-    # The pruning kernel reads scales and key norms through one symbolic length: as long as knsc.
     return unit_scales(kv)[: knsc.numel()] if kv_scales is None else padded_scales(kv_scales)
 
 
@@ -400,7 +503,6 @@ def _refine_sm100(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_del
     num_q, seq_len_kv = q.shape[0], kv.shape[0]
     bf16 = kv_scales is None
     mask_blocks = mask.shape[1]
-    # On FP8, refine each eight-row mask separately to avoid scoring the other half's survivors.
     bq = PRUNE_BLOCK_Q if (bf16 and block_q == PRUNE_BLOCK_Q and seq_len_kv >= 256 * 1024) else REFINE_BLOCK_Q
     min_splits = math.ceil(mask_blocks / refine_max_blocks(bf16, bq))
     flag_t = ks[:1] if flag is None else flag
@@ -447,11 +549,60 @@ def _scan_sm90(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, 
                dense: bool, q_operand=None):
     num_q, seq_len_kv = q.shape[0], kv.shape[0]
     num_splits = scan_kv_splits(num_q, seq_len_kv, sm_count(q.device.index))
-    bf16 = kv_scales is None
+    bf16 = q.dtype == torch.bfloat16
     scales = unit_scales(kv) if bf16 else padded_scales(kv_scales)
     _compile_scan_sm90(bf16, num_splits == 1 and not dense, dense)(
         as_operand(kv), q_operand_sm90(q) if q_operand is None else q_operand, weights, scales, ks, ke, origin,
         inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits,
+    )
+
+
+@functools.cache
+def _compile_qsa_scan_sm90(block_q: int, single_split: bool, bf16: bool, has_scales: bool, dense: bool,
+                           has_weights: bool, has_divisor: bool):
+    num_q, num_q_heads, w_rows, seq_len_kv, num_scales, cand_cap = (cute.sym_int() for _ in range(6))
+    elem = _elem(bf16)
+    return cute.compile(
+        QsaScanSm90(
+            block_q=block_q, single_split=single_split, bf16=bf16, has_scales=has_scales, dense=dense,
+            has_weights=has_weights, has_divisor=has_divisor,
+        ),
+        make_fake_tensor(elem, (seq_len_kv, HEAD_DIM), divisibility=16),
+        make_fake_tensor(elem, (num_q_heads, HEAD_DIM, 1), divisibility=16, leading_dim=1),
+        make_fake_tensor(Float32, (w_rows, QSA_HEADS), divisibility=4),
+        make_fake_tensor(Float32, (num_scales,), divisibility=4),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Float32, (num_q, cand_cap)),
+        make_fake_tensor(Int32, (num_q, cand_cap)),
+        make_fake_tensor(Int32, (num_q,)),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Float32(1.0),
+        _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+def _qsa_scan_sm90(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt,
+                   dense: bool, score_divisor: float = 1.0):
+    num_q, seq_len_kv = q.shape[0], kv.shape[0]
+    bf16 = q.dtype == torch.bfloat16
+    has_scales = (not bf16) and (kv_scales is not None)
+    has_weights = weights is not None
+    has_divisor = score_divisor != 1.0
+    block_q = pick_qsa_sm90_config(num_q, seq_len_kv, bf16, dense, q.device.index)
+    num_splits = scan_kv_splits(num_q, seq_len_kv, sm_count(q.device.index), next_n=block_q, block_kv=64)
+    single_split = num_splits == 1 and not dense
+    scales = padded_scales(kv_scales) if has_scales else _ones(q.device.index, 4)
+    w_arg = weights if has_weights else _dummy_qsa_weights(q.device.index)
+    _compile_qsa_scan_sm90(block_q, single_split, bf16, has_scales, dense, has_weights, has_divisor)(
+        as_operand(kv), as_operand(q).view(num_q * QSA_HEADS, HEAD_DIM, 1), w_arg, scales, ks, ke, origin,
+        inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, 1.0 / score_divisor,
     )
 
 
@@ -537,8 +688,10 @@ _Q_SCOPE: contextvars.ContextVar = contextvars.ContextVar("flashtopk_sm90_q_scop
 
 @contextlib.contextmanager
 def sm90_q_scope(q: torch.Tensor):
-    """Within one selection call: the SM90 kernels that take q (shared sample, scan, refine) share one Q operand,
-    built at first use and released when the call ends."""
+    """Within one selection call: the SM90 32-head kernels share one Q operand; 4-head QSA reads native Q (no-op)."""
+    if q.dim() == 3 and q.shape[1] == QSA_HEADS:
+        yield
+        return
     token = _Q_SCOPE.set([q, None])
     try:
         yield
@@ -556,20 +709,15 @@ def q_operand_sm90(q: torch.Tensor) -> torch.Tensor:
 
 
 def _q_operand_sm90(q: torch.Tensor) -> torch.Tensor:
-    """q as the SM90 kernels' Q operand, [tiles * 256, 128, 1] (uint8 for FP8): each 8-row tile's rows permuted so a
-    thread of the accumulator holds whole rows (scan_sm90.q_n_of); a partial last tile padded with zero rows."""
     num_q = q.shape[0]
     tiles = math.ceil(num_q / NEXT_N)
     qq = as_operand(q)
     if tiles * NEXT_N != num_q:
         qq = torch.nn.functional.pad(qq, (0, 0, 0, 0, 0, tiles * NEXT_N - num_q))
-    # q_n_of as a transpose: row 2b + a, head 2c + e of a tile is operand row 128a + 8c + 2b + e.
     return _permute_rows(qq, (tiles, 4, 2, 16, 2))
 
 
 def _permute_rows(x: torch.Tensor, shape) -> torch.Tensor:
-    """x's 128-element rows viewed as `shape` and transposed (0, 2, 3, 1, 4), as the [-1, 128, 1] operand; the rows
-    move as 8-byte words, which the strided copy moves far faster than single bytes."""
     words = x.contiguous().view(torch.int64)
     moved = words.view(*shape, words.shape[-1]).permute(0, 2, 3, 1, 4, 5).reshape(-1, words.shape[-1])
     return moved.view(x.dtype).view(-1, HEAD_DIM, 1)
@@ -580,25 +728,31 @@ def _permute_rows(x: torch.Tensor, shape) -> torch.Tensor:
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def scan(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt) -> None:
-    """Append every key of row r's window [ks[r], ke[r]) whose score passes the row's raw gate (from origin,
-    inv_delta and th_bucket) to its candidates as (-score, kv index). cand_cnt[r] ends as the row's hit count (slots
-    past the capacity are counted, not written); with KV splits it accumulates, so it must start at zero. BF16
-    operands when kv_scales is None."""
-    run = _scan_sm90 if arch(q) == 9 else _scan_sm100
-    run(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, dense=False)
+def scan(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt,
+         score_divisor: float = 1.0) -> None:
+    """Append every key of row r's window [ks[r], ke[r]) whose score passes the row's raw gate to its candidates."""
+    if q.shape[1] == QSA_HEADS:
+        run = _qsa_scan_sm90 if arch(q) == 9 else _qsa_scan_sm100
+        run(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt,
+            dense=False, score_divisor=score_divisor)
+    else:
+        run = _scan_sm90 if arch(q) == 9 else _scan_sm100
+        run(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, dense=False)
 
 
 def scan_dense(q, kv, kv_scales, weights, ks, ke, out: torch.Tensor, scratch: torch.Tensor,
-               q_operand: Optional[torch.Tensor] = None) -> None:
-    """out[r, key] = row r's score of every key of its window [ks[r], ke[r]), in the scan's bits; other entries are
-    left as they were. scratch: any [num_q] 4-byte tensor (the gate's inputs, read and unused). On SM90 q_operand,
-    when given, is q's operand already laid out (q_operand_sm90)."""
+               q_operand: Optional[torch.Tensor] = None, score_divisor: float = 1.0) -> None:
+    """out[r, key] = row r's score of every key of its window [ks[r], ke[r]), in the scan's bits."""
     gate = scratch.view(torch.float32)
     bucket = scratch.view(torch.int32)
-    run = _scan_sm90 if arch(q) == 9 else _scan_sm100
-    run(q, kv, kv_scales, weights, ks, ke, gate, gate, bucket, out, out.view(torch.int32), bucket, dense=True,
-        q_operand=q_operand)
+    if q.shape[1] == QSA_HEADS:
+        run = _qsa_scan_sm90 if arch(q) == 9 else _qsa_scan_sm100
+        run(q, kv, kv_scales, weights, ks, ke, gate, gate, bucket, out, out.view(torch.int32), bucket,
+            dense=True, score_divisor=score_divisor)
+    else:
+        run = _scan_sm90 if arch(q) == 9 else _scan_sm100
+        run(q, kv, kv_scales, weights, ks, ke, gate, gate, bucket, out, out.view(torch.int32), bucket, dense=True,
+            q_operand=q_operand)
 
 
 def prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, ks, ke, origin, inv_delta, th_bucket,
@@ -616,7 +770,6 @@ def prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, ks,
 
 
 def mask_shape(num_q: int, seq_len_kv: int) -> Tuple[int, int, int]:
-    """The pruning mask: per 8-row half of a 16-row tile and 128-key block, four words of one bit per key."""
     return 2 * math.ceil(num_q / PRUNE_BLOCK_Q), math.ceil(seq_len_kv / BLOCK_KV), 4
 
 
@@ -640,8 +793,6 @@ def prune_mask(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin,
 
 def prune_refine(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx,
                  cand_cnt, flag=None, expected_flag: int = 0, block_q: int = REFINE_BLOCK_Q) -> None:
-    """Pruning's second kernel: the full score of the keys the mask keeps, appended to the candidates as the scan
-    would."""
     if arch(q) == 9:
         _refine_sm90(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx,
                      cand_cnt, flag=flag, expected_flag=expected_flag)
@@ -651,11 +802,11 @@ def prune_refine(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_delt
 
 
 @functools.cache
-def _compile_sample_gather(bf16: bool):
+def _compile_sample_gather(bf16: bool, has_scales: bool):
     num_q, seq_len_kv, num_scales, padded = (cute.sym_int() for _ in range(4))
     elem = _elem(bf16)
     return cute.compile(
-        SampleGather(bf16=bf16),
+        SampleGather(bf16=bf16, has_scales=has_scales),
         make_fake_tensor(elem, (seq_len_kv, HEAD_DIM), divisibility=16),
         make_fake_tensor(Float32, (num_scales,)),
         make_fake_tensor(Int32, (num_q,)),
@@ -676,24 +827,25 @@ def _compile_sample_gather(bf16: bool):
 
 def sample_scores(q, kv, kv_scales, weights, ks, ke, num_samples: int, out: torch.Tensor, scratch: torch.Tensor,
                   lo: torch.Tensor, hi: torch.Tensor, health: torch.Tensor,
-                  kv_buf: Optional[torch.Tensor] = None, scales_buf: Optional[torch.Tensor] = None) -> None:
-    """The shared sample's keys p_j = floor((2j + 1) L / (2M)) packed, each row's sample window [lo[r], hi[r]) (and
-    the call's health zeroed, in one fused launch), then every row's sample scores out[r, lo[r]:hi[r]] by the dense
-    scan (the scan's bits, so calibration needs no seed margin)."""
+                  kv_buf: Optional[torch.Tensor] = None, scales_buf: Optional[torch.Tensor] = None,
+                  score_divisor: float = 1.0) -> None:
+    """Shared-sample gather + dense scan into `out[r, lo[r]:hi[r]]`."""
     seq_len_kv = kv.shape[0]
-    bf16 = kv_scales is None
+    bf16 = kv.dtype == torch.bfloat16
+    has_scales = (not bf16) and (kv_scales is not None)
     padded = math.ceil(num_samples / 4) * 4
     if kv_buf is None:
         kv_buf = torch.empty((padded, HEAD_DIM), dtype=torch.bfloat16 if bf16 else torch.uint8, device=kv.device)
     if scales_buf is None:
         scales_buf = torch.empty((padded,), dtype=torch.float32, device=kv.device)
-    scales_sample = None if bf16 else scales_buf[:padded]
-    scales_in = scales_buf[:1] if bf16 else kv_scales.reshape(-1)
-    _compile_sample_gather(bf16)(
+    scales_sample = scales_buf[:padded] if has_scales else None
+    scales_in = kv_scales.reshape(-1) if has_scales else scales_buf[:1]
+    _compile_sample_gather(bf16, has_scales)(
         as_operand(kv), scales_in, ks, ke, kv_buf[:padded], scales_buf[:padded], lo, hi, health,
         q.shape[0], seq_len_kv, num_samples, padded,
     )
-    scan_dense(q, kv_buf[:num_samples].view(kv.dtype), scales_sample, weights, lo, hi, out, scratch)
+    scan_dense(q, kv_buf[:num_samples].view(kv.dtype), scales_sample, weights, lo, hi, out, scratch,
+               score_divisor=score_divisor)
 
 
 @functools.cache
@@ -1067,9 +1219,6 @@ def _compile_seed_prep():
 
 def seed_prep(sample, ks, ke, col_lo, col_hi, topk: int, slack_topk: float, k_min: int, origin, inv_delta, th_bucket,
               cand_cnt) -> None:
-    """Each row's bucket map (origin, inv_delta) and seed gate (th_bucket) from its samples sample[r, col_lo[r]:
-    col_hi[r]], aiming at the topk-th best key of a row read whole and at about slack_topk candidates otherwise (at
-    least the k_min-th best sample); cand_cnt is zeroed."""
     _compile_seed_prep()(sample, ks, ke, col_lo, col_hi, origin, inv_delta, th_bucket, cand_cnt, sample.shape[0],
                          topk, slack_topk, k_min)
 
@@ -1111,9 +1260,6 @@ def _unused_health(device_index: int) -> Tuple[torch.Tensor, torch.Tensor]:
 def select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_rows, stats: bool = False,
            write_scores: bool = True,
            gate: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None) -> None:
-    """Each row's exact top-k of its candidates into scores / indices in canonical order (score descending, index
-    ascending; -inf / -1 padding last), accumulating the call's health and recording its first bad rows.
-    Passing calibrated ``gate=(origin, inv_delta, th_bucket)`` enables the 1-pass FP32-log fast path."""
     if gate is not None:
         origin, inv_delta, th_bucket = gate
         if (origin.shape[0] != cand_val.shape[0] or inv_delta.shape[0] != cand_val.shape[0]
@@ -1130,49 +1276,43 @@ def select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_ro
     )
 
 
-def select_dense(dense, ks, ke, row_map, scores, indices, splits: int = 1) -> None:
-    """Recovery: slot s's exact top-k over its window [ks[s], ke[s]) of dense[s] (the index is the column), in
-    canonical order, to row row_map[s] of scores / indices; slots mapped to -1 are skipped. With splits > 1 each slot
-    is cut into that many slices, and slice p of slot s writes its own top-k to row s * splits + p of the stage
-    buffers scores / indices instead (select_staged finishes)."""
+def select_dense(dense, ks, ke, row_map, scores, indices, splits: int = 1, write_scores: bool = True) -> None:
     health, bad_rows = _unused_health(dense.device.index)
     dummy_f = ks.view(torch.float32)
-    _compile_select(scores.shape[1], DENSE, True, False)(
+    _compile_select(scores.shape[1], DENSE, write_scores, False)(
         dense, dense.view(torch.int32), ks, ks, ke, row_map, dummy_f, dummy_f, ks, scores, indices, health, bad_rows,
         dense.shape[0] * splits, splits, 0,
     )
 
 
-def select_staged(stage_scores, stage_indices, row_map, scores, indices) -> None:
-    """Recovery's second stage: slot s's exact top-k over its slices' selections (stage rows s * splits ... s * splits
-    + splits - 1), to row row_map[s] of scores / indices."""
+def select_staged(stage_scores, stage_indices, row_map, scores, indices, write_scores: bool = True) -> None:
     health, bad_rows = _unused_health(stage_scores.device.index)
     slots = row_map.shape[0]
     dummy_f = row_map.view(torch.float32)
-    _compile_select(scores.shape[1], STAGED, True, False)(
+    _compile_select(scores.shape[1], STAGED, write_scores, False)(
         stage_scores.view(slots, -1), stage_indices.view(slots, -1), row_map, row_map, row_map, row_map,
         dummy_f, dummy_f, row_map, scores, indices, health, bad_rows, slots, 1, 0,
     )
 
 
 @functools.cache
-def _compile_triage(words_per_head: int, sm90: bool):
-    num_q, slots_flat = cute.sym_int(), cute.sym_int()
+def _compile_triage(words_per_head: int, sm90: bool, heads: int = NUM_HEADS, has_weights: bool = True):
+    num_q, w_rows, slots_flat = cute.sym_int(), cute.sym_int(), cute.sym_int()
     vec = (num_q,)
     slots = (RECOVERY_ROWS,)
     return cute.compile(
-        Triage(words_per_head, sm90),
+        Triage(words_per_head, sm90, heads=heads, has_weights=has_weights),
         make_fake_tensor(cutlass.Int64, (HEALTH_WORDS,)),
         make_fake_tensor(Int32, slots),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
-        make_fake_tensor(Int32, (num_q, NUM_HEADS * words_per_head)),
-        make_fake_tensor(Float32, (num_q, NUM_HEADS)),
+        make_fake_tensor(Int32, (num_q, heads * words_per_head)),
+        make_fake_tensor(Float32, (w_rows, heads)),
         make_fake_tensor(Int32, slots),
         make_fake_tensor(Int32, slots),
         make_fake_tensor(Int32, slots),
         make_fake_tensor(Int32, (slots_flat,)),
-        make_fake_tensor(Float32, (RECOVERY_ROWS, NUM_HEADS)),
+        make_fake_tensor(Float32, (RECOVERY_ROWS, heads)),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
@@ -1184,17 +1324,43 @@ def _compile_triage(words_per_head: int, sm90: bool):
 
 def triage(health, bad_rows, ks, ke, q, weights, row_map, slot_ks, slot_ke, q_gather, w_gather, whole_map, whole_ks,
            whole_ke) -> None:
-    """Recovery's plan from the health (triage.py): per-row slots (map, windows, gathered q and weights; q_gather
-    holds the SM90 Q operand on SM90) and whole-call windows, each empty unless its recovery applies."""
-    num_q = q.shape[0]
-    words = q.contiguous().view(num_q, -1).view(torch.int32)
-    _compile_triage(words.shape[1] // NUM_HEADS, arch(q) == 9)(
-        health, bad_rows, ks, ke, words, weights, row_map, slot_ks, slot_ke, q_gather, w_gather, whole_map, whole_ks,
-        whole_ke, num_q)
+    num_q, heads, _ = q.shape
+    qc = q if q.is_contiguous() else q.contiguous()
+    words = qc.view(num_q, -1).view(torch.int32)
+    has_weights = weights is not None
+    _compile_triage(words.shape[1] // heads, arch(q) == 9, heads=heads, has_weights=has_weights)(
+        health, bad_rows, ks, ke, words, weights if has_weights else w_gather, row_map, slot_ks, slot_ke, q_gather,
+        w_gather, whole_map, whole_ks, whole_ke, num_q)
 
 
-def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
-    """Compile every kernel variant a selection on this architecture and dtype can take (each once per process)."""
+def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int, heads: int = NUM_HEADS,
+           score_divisor: float = 1.0) -> None:
+    """Compile every kernel variant a selection on this architecture, head count, and dtype can take."""
+    if heads == QSA_HEADS:
+        has_div = score_divisor != 1.0
+        scale_modes = (False,) if bf16 else (False, True)
+        if arch_major == 9:
+            for hs in scale_modes:
+                for bq in (32, 64):
+                    for single_split in (True, False):
+                        _compile_qsa_scan_sm90(bq, single_split, bf16, hs, False, False, has_div)
+                    _compile_qsa_scan_sm90(bq, False, bf16, hs, True, False, has_div)
+                _compile_sample_gather(bf16, hs)
+        else:
+            for hs in scale_modes:
+                for bq in (32, 64):
+                    for sm in (0, 1, 2):
+                        _compile_qsa_scan_sm100(bq, sm, bf16, hs, False, False, has_div)
+                    _compile_qsa_scan_sm100(bq, 1, bf16, hs, True, False, has_div)
+                _compile_sample_gather(bf16, hs)
+        _compile_seed_prep()
+        for write_scores in (False, True):
+            _compile_select(topk, CANDIDATES, write_scores, True)
+            for source in (DENSE, STAGED):
+                _compile_select(topk, source, write_scores, False)
+        _compile_triage(words_per_head, arch_major == 9, heads=heads, has_weights=False)
+        return
+
     dev_idx = torch.cuda.current_device()
     if not torch.cuda.is_current_stream_capturing():
         _zero_flag_cached(dev_idx)
@@ -1228,7 +1394,7 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
             _compile_decide_k64()
         _compile_refine_sm100(bf16, REFINE_BLOCK_Q)
         _compile_refine_sm100(bf16, PRUNE_BLOCK_Q)
-    _compile_sample_gather(bf16)
+    _compile_sample_gather(bf16, not bf16)
     _compile_decide(False, True)
     if arch_major == 10:
         _compile_decide(True, True)
@@ -1237,12 +1403,12 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
         _compile_select(topk, CANDIDATES, write_scores, True)
     for source in (DENSE, STAGED):
         _compile_select(topk, source, True, False)
-    _compile_triage(words_per_head, arch_major == 9)
+    _compile_triage(words_per_head, arch_major == 9, heads=NUM_HEADS, has_weights=True)
 
 
 def supported(q: torch.Tensor, kv: Optional[torch.Tensor] = None) -> bool:
-    """The kernels' shapes: [num_q, 32, 128] queries, 128-wide keys, FP8 or BF16, on SM90 or SM100."""
-    if not q.is_cuda or q.dim() != 3 or q.shape[1] != NUM_HEADS or q.shape[2] != HEAD_DIM:
+    """The kernels' shapes: [num_q, 4|32, 128] queries, 128-wide keys, FP8 or BF16, on SM90 or SM100."""
+    if not q.is_cuda or q.dim() != 3 or q.shape[1] not in (QSA_HEADS, NUM_HEADS) or q.shape[2] != HEAD_DIM:
         return False
     if q.dtype not in (torch.float8_e4m3fn, torch.bfloat16) or arch(q) not in (9, 10):
         return False

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -32,11 +34,12 @@ def samples_below(x, seq_len_kv, samples) -> Int32:
 
 
 class SampleGather:
-    """Fused shared-sample prep: gathers kv[p_j] and FP8 scales[p_j] (4-float zero padded), computes [lo, hi), and
-    zeros health in one 128-bit coalesced launch."""
+    """Fused shared-sample prep: gathers kv[p_j] and optional FP8 scales[p_j] (4-float zero padded), computes
+    [lo, hi), and zeros health in one 128-bit coalesced launch."""
 
-    def __init__(self, *, bf16: bool = False):
+    def __init__(self, *, bf16: bool = False, has_scales: Optional[bool] = None):
         self.bf16 = bf16
+        self.has_scales = (not bf16) if has_scales is None else (has_scales and not bf16)
         self.row_bytes = HEAD_DIM * (2 if bf16 else 1)
         self.chunks_per_row = self.row_bytes // 16
 
@@ -93,11 +96,11 @@ class SampleGather:
                 )
                 v0, v1, v2, v3 = load_global_v4_b32(src_addr)
                 store_global_v4_b32(dst_addr, v0, v1, v2, v3)
-            if cutlass.const_expr(not self.bf16):
+            if cutlass.const_expr(self.has_scales):
                 if lane_s == 0:
                     mScalesOut[j] = mScales[Int32(pos)]
         elif j < padded_samples:
-            if cutlass.const_expr(not self.bf16):
+            if cutlass.const_expr(self.has_scales):
                 if lane_s == 0:
                     mScalesOut[j] = Float32(0.0)
 
