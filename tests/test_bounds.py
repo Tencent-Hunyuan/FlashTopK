@@ -51,3 +51,96 @@ def test_fp64_bound(dtype, pruning):
     assert int(missed.sum()) == 0
     full = valid.sum(1) == (ke - ks).clamp(min=0).clamp(max=TOPK)
     assert bool(full.all())
+
+
+@pytest.mark.parametrize("cols", [16, 24])
+def test_sm100_bf16_k64_bound_and_exact(cols):
+    """SM100 BF16 K=64 Joint Q+K Stiefel prefix bound (16-col N=256 and 24-col RS192) is 100% sound and
+    produces bit-exact top-k matching full dense scan."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 only")
+    from flashtopk import plan as planner
+    from flashtopk.kernels import launch
+
+    rows, L = 64, 8192
+    q, kv, _, w, ks, ke = make_call(rows, L, torch.bfloat16, seed=17 + cols, windows="causal")
+    # Inject strong low-rank structure so K=64 actually prunes aggressively
+    u_r, _ = torch.linalg.qr(torch.randn(128, 64, device="cuda"))
+    q = ((q.float() @ u_r) @ u_r.T).to(torch.bfloat16).contiguous()
+    kv = ((kv.float() @ u_r) @ u_r.T).to(torch.bfloat16).contiguous()
+
+    sel_ref = flashtopk.Selector(TOPK, dtype=torch.bfloat16, pruning="off", return_scores=True)
+    ref_scores, ref_idx = sel_ref.run(q, kv, w, ks, ke, None)
+
+    # Calibrate gates via a standard Selector pass, then invoke K=64 plan + prune_mask + refine directly
+    sel = flashtopk.Selector(TOPK, dtype=torch.bfloat16, pruning="off", return_scores=True).plan(rows, L, warmup=False)
+    num_samples = flashtopk.topk.sample_count(L)
+    width = ((num_samples + 3) // 4) * 4
+    sample = sel._arena[: rows * width].view(rows, width)
+    origin, inv_delta, th_bucket = sel._origin[:rows], sel._inv_delta[:rows], sel._th_bucket[:rows]
+    lo, hi, cand_cnt = sel._lo[:rows], sel._hi[:rows], sel._cand_cnt[:rows]
+    launch.sample_scores(q, kv, None, w, ks, ke, num_samples, sample, cand_cnt, lo, hi, sel._health,
+                         sel._sample_kv, sel._sample_scales)
+    cap = flashtopk.topk.candidate_cap(TOPK, rows, L)
+    seed_topk = min(TOPK + 1, cap)
+    launch.seed_prep(sample, ks, ke, lo, hi, seed_topk, 2.0 * TOPK, min(32, seed_topk),
+                     origin, inv_delta, th_bucket, cand_cnt)
+
+    pl = planner._Plan(q, w, kv, None, ks, ke, origin, inv_delta, th_bucket, three_way=True, enable_k64=True)
+    pl.prepare_k64_samples(kv, None)
+    pl.project_kv_k64(kv, None)
+    pl.rows_k64(rows, False, None, cols=cols, target_flag=3 if cols == 16 else 4, write_plan=True)
+    qk, wk, allow, l_tail, kv_k64, knsc, tail_norm = pl.operands_k64(cols)
+
+    cand_val = sel._arena[: rows * cap].view(rows, cap)
+    cand_idx = sel._arena[rows * cap: 2 * rows * cap].view(torch.int32).view(rows, cap)
+    mask = launch.prune_mask(qk, kv_k64, None, knsc, wk, allow, ks, ke, origin, inv_delta, th_bucket,
+                             tail_norm=tail_norm, l_tail=l_tail)
+    launch.prune_refine(q, kv, None, knsc, w, mask, ks, ke, origin, inv_delta, th_bucket,
+                        cand_val, cand_idx, cand_cnt, block_q=16 if cols == 16 else 8)
+    scores = torch.empty_like(ref_scores)
+    indices = torch.empty_like(ref_idx)
+    launch.select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, sel._health, sel._bad_rows,
+                  write_scores=True, gate=(origin, inv_delta, th_bucket))
+    sel._recovery.run(q, kv, None, w, ks, ke, sel._health, sel._bad_rows, scores, indices)
+    assert torch.equal(indices, ref_idx)
+    assert torch.equal(scores.view(torch.int32), ref_scores.view(torch.int32))
+
+
+def test_sm100_fp8_fast24_exact():
+    """SM100 FP8-Fast24 (N=208, SPLIT_KV=256, col-major operand) produces bit-exact top-k matching full scan."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 only")
+    from flashtopk import plan as planner
+    from flashtopk.kernels import launch
+
+    rows, L = 64, 8192
+    q, kv, s, w, ks, ke = make_call(rows, L, torch.float8_e4m3fn, seed=29, windows="causal")
+    sel_ref = flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn, pruning="off", return_scores=True)
+    ref_scores, ref_idx = sel_ref.run(q, kv, w, ks, ke, s)
+
+    sel = flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn, pruning="off", return_scores=True).plan(rows, L, warmup=False)
+    num_samples = flashtopk.topk.sample_count(L)
+    width = ((num_samples + 3) // 4) * 4
+    sample = sel._arena[: rows * width].view(rows, width)
+    origin, inv_delta, th_bucket = sel._origin[:rows], sel._inv_delta[:rows], sel._th_bucket[:rows]
+    lo, hi, cand_cnt = sel._lo[:rows], sel._hi[:rows], sel._cand_cnt[:rows]
+    launch.sample_scores(q, kv, s, w, ks, ke, num_samples, sample, cand_cnt, lo, hi, sel._health,
+                         sel._sample_kv, sel._sample_scales)
+    cap = flashtopk.topk.candidate_cap(TOPK, rows, L)
+    seed_topk = min(TOPK + 1, cap)
+    launch.seed_prep(sample, ks, ke, lo, hi, seed_topk, 1.8 * TOPK, min(32, seed_topk),
+                     origin, inv_delta, th_bucket, cand_cnt)
+
+    qp, wp, allow, knsc, _ = planner.plan_operands(q, w, kv, s, ks, ke, origin, inv_delta, th_bucket, cols=24)
+    cand_val = sel._arena[: rows * cap].view(rows, cap)
+    cand_idx = sel._arena[rows * cap: 2 * rows * cap].view(torch.int32).view(rows, cap)
+    launch.prune_scan(q, qp, kv, s, knsc, w, wp, allow, ks, ke, origin, inv_delta, th_bucket,
+                      cand_val, cand_idx, cand_cnt)
+    scores = torch.empty_like(ref_scores)
+    indices = torch.empty_like(ref_idx)
+    launch.select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, sel._health, sel._bad_rows,
+                  write_scores=True, gate=(origin, inv_delta, th_bucket))
+    sel._recovery.run(q, kv, s, w, ks, ke, sel._health, sel._bad_rows, scores, indices)
+    assert torch.equal(indices, ref_idx)
+    assert torch.equal(scores.view(torch.int32), ref_scores.view(torch.int32))
