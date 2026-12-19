@@ -315,6 +315,63 @@ def test_qsa_select_dense_bounds_adversarial():
     assert_same((got_s, got_i), ref_dense)
 
 
+@pytest.mark.skipif(gpu_arch() != 10, reason="SM100 dense grid")
+@pytest.mark.parametrize("rows", [1024, 16384])
+def test_qsa_sm100_dense_grid(monkeypatch, rows):
+    """The 1M x 16K sample uses 4093 keys. A hybrid tail would launch negative query tiles."""
+    monkeypatch.delenv("FLASHTOPK_QSA_BLOCK_Q", raising=False)
+    monkeypatch.setattr(launch, "sm_count", lambda device: 152)
+    width = 4093
+    tiles = rows // 64
+    splits, _, tail = launch.qsa_scan_schedule(rows, width, 152, next_n=64, dense=False)
+    assert (tail > 1) if rows == 16384 else (splits > 1)
+    compile_scan = launch._compile_qsa_scan_sm100
+
+    def checked_compile(*spec):
+        kernel = compile_scan(*spec)
+
+        def checked_launch(*args):
+            assert args[-4:-1] == (splits, tiles, 1)
+            return kernel(*args)
+
+        return checked_launch
+
+    monkeypatch.setattr(launch, "_compile_qsa_scan_sm100", checked_compile)
+    q = torch.ones((rows, 4, 128), dtype=torch.float8_e4m3fn, device="cuda")
+    kv = torch.ones((width, 128), dtype=q.dtype, device=q.device)
+    lo = torch.zeros(rows, dtype=torch.int32, device=q.device)
+    hi = torch.full_like(lo, width)
+    out = torch.full((rows, 4096), -1.0, dtype=torch.float32, device=q.device)
+    launch.scan_dense(q, kv, None, None, lo, hi, out, torch.empty_like(lo))
+    assert bool((out[:, :width] == 512.0).all())
+    assert bool((out[:, width:] == -1.0).all())
+
+
+@pytest.mark.skipif(gpu_arch() != 10, reason="SM100 whole-call grid")
+@pytest.mark.parametrize("keys,chunk", [(32768, 16384), (49152, 10880)])
+def test_qsa_sm100_active_recovery(keys, chunk, monkeypatch):
+    """Force a full recovery batch and a ragged tail with the 128K and 192K prefill plans."""
+    from flashtopk.kernels.selection import H_BAD, H_OVERFLOW, RECOVERY_ROWS
+
+    monkeypatch.delenv("FLASHTOPK_QSA_BLOCK_Q", raising=False)
+    rows = chunk + 1025
+    dtype = torch.float8_e4m3fn
+    sel = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=dtype, pruning="off", return_scores=True)
+    sel.plan(65536, keys, warmup=False)
+    sel._health[H_OVERFLOW] = 1
+    sel._health[H_BAD] = RECOVERY_ROWS + 1
+    q = torch.ones((rows, 4, 128), dtype=dtype, device="cuda")
+    kv = torch.ones((keys, 128), dtype=dtype, device=q.device)
+    starts = torch.arange(rows, device=q.device, dtype=torch.int32)
+    ends = starts + QSA_TOPK
+    scores = torch.full((rows, QSA_TOPK), -1.0, device=q.device)
+    indices = torch.full_like(scores, -1, dtype=torch.int32)
+    sel._recovery.run(q, kv, None, None, starts, ends, sel._health, sel._bad_rows, scores, indices)
+    # Every valid score is tied. The exact result must contain the entire window in order.
+    assert bool((scores == 512.0).all())
+    assert torch.equal(indices, starts[:, None] + torch.arange(QSA_TOPK, device=q.device, dtype=torch.int32))
+
+
 def test_qsa_zero_health_isolation():
     """Direct-dense path reports zero health even after an earlier scan call on the same Selector."""
     sel = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.bfloat16, pruning="off")

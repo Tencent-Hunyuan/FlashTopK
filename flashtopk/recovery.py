@@ -145,7 +145,7 @@ class Recovery:
                 if rows != cached_rows:
                     bq = launch.pick_qsa_sm100_block_q(rows, bf16, True)
                     num_splits, full_tiles, tail_chunks = launch.qsa_scan_schedule(
-                        rows, seq_len_kv, self._sm_count, next_n=bq
+                        rows, seq_len_kv, self._sm_count, next_n=bq, dense=True
                     )
                     scan_fn = launch._compile_qsa_scan_sm100(bq, 1, bf16, has_scales, True, has_weights, has_divisor)
                     cached_rows = rows
