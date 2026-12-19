@@ -19,6 +19,43 @@ PRUNE_BLOCK_Q = 16  # query rows of a row-split pruning tile (SM90, SM100 16-col
 PRUNE_COLS = 16  # default columns of the pruning operand
 PRUNE_COLS_24 = 24  # tighter 24-column pruning operand (SM100: 22 retained + 2 agg/lin; 16-row FP8/K=64, 8-row BF16 K=128)
 REFINE_BLOCK_Q = 8  # query rows of a refine tile
+# KV-position PAA segment constants (SM100 16-col FP8/BF16 K=128 & BF16 K=64):
+# - SEG_COUNT=16 matches PlanHeadActivity's 256 samples / 16 half-warps (16 keys/seg, 4 warp-bfly shuffles).
+# - SEG_COUNT_LONG=32 matches 32 quarter-warps (8 keys/seg, 3 warp-bfly shuffles).
+# - SEG_LONG_MIN_KEYS=512K keeps segment width in 16K–32K keys (64–128 outer 256-key tiles) across [256K, 1M].
+#   B200 calibration (current CuTe-planner version, all 10 calibration layers [0,8,15,23,31,38,46,54,62,69] x
+#   9 lengths {128K,256K,400000,512K,524287,524289,650000,768K,1M} x 4 paths = 320 symmetric ABBA pairs):
+#   * <=512K: 16-seg wins fp8_auto (1304.37 vs 1309.10 ms), bf16_forced_k128 (1930.31 vs 1944.16 ms, 5/5 lengths),
+#     and bf16_forced_k64 at 512K (525.61 vs 527.03 ms); bf16_auto nearly tied (1938.97 vs 1936.26 ms).
+#   * 1M (>512K): 32-seg wins 4/4 paths on both all-10 layers (fp8_auto 674.48 vs 679.23, bf16_auto 918.71 vs
+#     928.54, bf16_forced_k128 996.27 vs 998.29, bf16_forced_k64 991.37 vs 999.06 ms) and the 6-layer subset
+#     [0,15,23,38,46,62] (413.47 vs 415.38, 585.38 vs 592.54, 616.26 vs 622.08, 690.64 vs 693.79 ms; consistent
+#     with the pre-CuTe 6-layer Exp 3A 4/4 1M win).
+#   * >512K overall (10 layers): 32-seg wins bf16_auto (-11.68 ms: 650000 -4.50 ms, 1M -9.83 ms, 524289 +0.04%)
+#     and bf16_forced_k64 (-1.22 ms), while near-boundary 524289 incurs <=0.81% on fp8_auto/forced paths.
+#   * Unified 512K threshold beats always_16 (8090.08 vs 8099.29 ms) and always_32 (8092.10 ms) across 180 auto
+#     pairs, beats T=650K/768K on bf16_auto (4771.16 vs 4775.44/4773.01 ms), and stays within 0.066% of T=768K
+#     overall without splitting seg_count_for_kv by dtype or exceeding 32K keys/segment.
+# - SEG_MIN_KEYS=4096 guarantees >=256 keys (1 outer tile) per segment for 16 segments.
+SEG_COUNT = 16
+SEG_COUNT_LONG = 32
+SEG_LONG_MIN_KEYS = 512 * 1024
+SEG_MIN_KEYS = 4096
+
+
+def seg_count_for_kv(seq_len_kv: int) -> int:
+    """Compile-time PAA segment count for a given KV length (32 above 512K, 16 otherwise)."""
+    return SEG_COUNT_LONG if seq_len_kv > SEG_LONG_MIN_KEYS else SEG_COUNT
+
+
+def seg_end_key(seg: int, seq_len_kv: int, seg_count: int = SEG_COUNT) -> int:
+    """Exclusive upper key boundary ceil((seg + 1) * seq_len_kv / seg_count) of segment ``seg``.
+
+    Matches the exact key-to-segment partition ``floor(key * seg_count / seq_len_kv) == seg``
+    shared by PlanHeadActivity (``act_cols``), ``_plan_kernel``/``_plan_k64_kernel`` (``plan_cols``),
+    and ``PruneSm100`` outer-tile midpoint switching.
+    """
+    return ((seg + 1) * seq_len_kv + seg_count - 1) // seg_count
 
 
 def prune_block_q(cols: int = PRUNE_COLS, bf16: bool = False, head_dim: int = HEAD_DIM) -> int:
@@ -242,6 +279,38 @@ def cp_async_16(smem_addr, gmem_addr, *, loc=None, ip=None) -> None:
         [Int32(smem_addr).ir_value(loc=loc, ip=ip), cutlass.Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "cp.async.cg.shared.global [$0], [$1], 16;",
         "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async_mbarrier_arrive(mbar_smem_addr, *, loc=None, ip=None) -> None:
+    """Arrive on a shared-memory mbarrier once all prior cp.async issued by this thread complete (noinc)."""
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_smem_addr).ir_value(loc=loc, ip=ip)],
+        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def copy_shared_16(dst_smem_addr, src_smem_addr, *, loc=None, ip=None) -> None:
+    """Copy 16 bytes from shared memory to shared memory via 128-bit vector ld/st."""
+    llvm.inline_asm(
+        None,
+        [Int32(dst_smem_addr).ir_value(loc=loc, ip=ip), Int32(src_smem_addr).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 r0, r1, r2, r3; ld.shared.v4.b32 {r0, r1, r2, r3}, [$1]; st.shared.v4.b32 [$0], {r0, r1, r2, r3}; }",
+        "r,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

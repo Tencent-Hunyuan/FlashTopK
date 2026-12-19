@@ -33,6 +33,8 @@ from .common import (
     PRUNE_COLS,
     PRUNE_COLS_24,
     REFINE_BLOCK_Q,
+    SEG_COUNT,
+    SEG_COUNT_LONG,
     prune_block_q,
 )
 from .prune_sm100 import PruneSm100
@@ -43,6 +45,9 @@ from .refine_sm90 import MAX_BLOCKS as REFINE_SM90_MAX_BLOCKS
 from .refine_sm90 import RefineSm90
 from .scan_sm100 import ScanSm100
 from .scan_sm90 import ScanSm90
+from .plan_cute import COV_SPLIT_K, BasisCov64, BasisStiefel64
+from .plan_k128_sm100 import PlanK128Sm100
+from .plan_k64_sm100 import PlanK64Sm100
 from .plan_sm100 import ROWS as PLAN_ACTIVITY_ROWS, PlanHeadActivity
 from .prologue import EST_WORDS, PLAN_SAMPLES, Decide, DecideK64, SampleGather, SmemCholSolve64
 from .seed_prep import SeedPrep
@@ -64,28 +69,38 @@ def _stream():
 
 
 @functools.cache
-def _compile_plan_activity(bf16: bool, estimate: bool):
-    rows, heads = cute.sym_int(), cute.sym_int()
+def _compile_plan_activity(bf16: bool, estimate: bool, seg_count: int = 0):
+    rows, heads, seg_cols = cute.sym_int(), cute.sym_int(), cute.sym_int()
     elem = _elem(bf16)
+    mask_cols = seg_count if seg_count > 0 else seg_cols
     return cute.compile(
-        PlanHeadActivity(bf16, estimate),
+        PlanHeadActivity(bf16, estimate, seg_count=seg_count),
         make_fake_tensor(elem, (heads, HEAD_DIM), divisibility=16),
         make_fake_tensor(elem, (PLAN_SAMPLES, HEAD_DIM), divisibility=16),
         make_fake_tensor(Int32, (PLAN_SAMPLES,)),
         make_fake_tensor(Int32, (rows,)),
         make_fake_tensor(Int32, (rows,)),
         make_fake_tensor(Float32, (rows, NUM_HEADS), divisibility=4),
+        make_fake_tensor(Int32, (rows, mask_cols), divisibility=4),
         make_fake_tensor(Int32, (1,)),
-        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), _stream(),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), _stream(),
         options="--enable-tvm-ffi",
     )
 
 
-def plan_head_activity(q, keys, cols, ks, ke, rates, flag, num_rows, stride, estimate, skip_est, bf16):
+def plan_head_activity(q, keys, cols, ks, ke, rates, seg_masks, flag, num_rows, stride, estimate, skip_est, bf16, *,
+                       seg_count: int = 0, seg_flag=None, seg_mode: int = 0):
+    # Persistent grid capped at sm_count (148 CTAs on B200) so each CTA TMA-loads the 256 sample keys once
+    # and loops across 8-row query groups; empirically cuts 32K-row latency -24%..-29% vs non-persistent
+    # groups=4096 CTAs when paired with Q_STAGES=2 (B200 Exp 3D: BF16 0.2249->0.1604 ms, FP8 0.2074->0.1569 ms).
     groups = (num_rows + PLAN_ACTIVITY_ROWS - 1) // PLAN_ACTIVITY_ROWS
-    _compile_plan_activity(bf16, estimate)(
-        as_operand(q).contiguous().view(-1, HEAD_DIM), as_operand(keys), cols, ks, ke, rates,
-        ks[:1] if flag is None else flag, q.shape[0], groups, stride, int(skip_est), int(flag is not None),
+    num_ctas = min(groups, sm_count(q.device.index))
+    sf = _zero_flag(q.device.index) if seg_flag is None else seg_flag
+    _compile_plan_activity(bf16, estimate, seg_count)(
+        as_operand(q).contiguous().view(-1, HEAD_DIM), as_operand(keys), cols, ks, ke, rates, seg_masks,
+        ks[:1] if flag is None else flag, sf, q.shape[0], groups, num_ctas, stride, int(skip_est),
+        int(flag is not None), seg_mode,
     )
 
 
@@ -243,12 +258,36 @@ def _scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket,
 
 
 @functools.cache
-def _compile_prune_sm100(bf16: bool, cols: int = PRUNE_COLS, head_dim: int = HEAD_DIM):
-    num_q, pair_heads, seq_len_kv, num_scales, num_words = (cute.sym_int() for _ in range(5))
+def _zero_flag_cached(device_index: int) -> torch.Tensor:
+    return torch.zeros(1, dtype=torch.int32, device=torch.device("cuda", device_index))
+
+
+def _zero_flag(device_index: int) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(1, dtype=torch.int32, device=torch.device("cuda", device_index))
+    return _zero_flag_cached(device_index)
+
+
+@functools.cache
+def _dummy_meta_seg_cached(device_index: int) -> torch.Tensor:
+    return torch.zeros((1, 4), dtype=torch.float32, device=torch.device("cuda", device_index))
+
+
+def _dummy_meta_seg(device_index: int) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros((1, 4), dtype=torch.float32, device=torch.device("cuda", device_index))
+    return _dummy_meta_seg_cached(device_index)
+
+
+@functools.cache
+def _compile_prune_sm100(bf16: bool, cols: int, head_dim: int, seg_count: int):
+    num_q, pair_heads, seq_len_kv, num_scales, num_words, q_seg_rows, meta_seg_rows = (
+        cute.sym_int() for _ in range(7)
+    )
     elem = _elem(bf16)
     w_cols = cols if bf16 else cols + 4
     return cute.compile(
-        PruneSm100(bf16=bf16, cols=cols, head_dim=head_dim),
+        PruneSm100(bf16=bf16, cols=cols, head_dim=head_dim, seg_count=seg_count),
         make_fake_tensor(elem, (seq_len_kv, head_dim), divisibility=16),
         make_fake_tensor(elem, (pair_heads, head_dim, 1), divisibility=16, leading_dim=1),
         make_fake_tensor(Float32, (num_q, w_cols), divisibility=4),
@@ -263,6 +302,10 @@ def _compile_prune_sm100(bf16: bool, cols: int = PRUNE_COLS, head_dim: int = HEA
         make_fake_tensor(Float32, (num_q,)),
         make_fake_tensor(Int32, (num_words,)),
         make_fake_tensor(Int32, (1,)),
+        make_fake_tensor(elem, (q_seg_rows, head_dim), divisibility=16),
+        make_fake_tensor(Float32, (meta_seg_rows, 4), divisibility=4),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0),
         Int32(0),
         Int32(0),
         Int32(0),
@@ -317,7 +360,8 @@ def _prune_cols(w_prune: torch.Tensor, bf16: bool = True) -> int:
 
 
 def _mask_sm100(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin, inv_delta, th_bucket, mask,
-                flag=None, expected_flag: int = 0, tail_norm=None, l_tail=None):
+                flag=None, expected_flag: int = 0, tail_norm=None, l_tail=None,
+                q_seg=None, meta_seg=None, seg_flag=None, seg_count: int = 0):
     num_q, seq_len_kv = ks.shape[0], kv.shape[0]
     head_dim = kv.shape[1]
     bf16 = kv_scales is None
@@ -332,11 +376,23 @@ def _mask_sm100(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin
     num_splits = prune_kv_splits(num_q, seq_len_kv, block_q, min_splits, props.multi_processor_count)
     scales_arg = tail_norm.reshape(-1) if (bf16 and tail_norm is not None) else _pruning_scales(kv, kv_scales, knsc)
     l_tail_arg = allowance if l_tail is None else l_tail
-    _compile_prune_sm100(bf16, cols, head_dim)(
+    use_seg_args = (
+        cols == PRUNE_COLS and seg_count > 0 and q_seg is not None and meta_seg is not None
+        and seg_flag is not None
+    )
+    q_seg_arg = as_operand(q_seg).view(-1, head_dim) if use_seg_args else as_operand(q_prune).view(-1, head_dim)
+    meta_seg_arg = meta_seg if use_seg_args else _dummy_meta_seg(kv.device.index)
+    seg_flag_arg = seg_flag if use_seg_args else _zero_flag(kv.device.index)
+    seg_enable_arg = 1 if use_seg_args else 0
+    args = (
         as_operand(kv), as_operand(q_prune).view(-1, head_dim, 1), w_prune, scales_arg,
         knsc.reshape(-1), ks, ke, origin, inv_delta, th_bucket, allowance, l_tail_arg, mask.view(-1), flag_t,
-        num_q, seq_len_kv, mask.shape[1], num_splits, expected_flag,
+        q_seg_arg, meta_seg_arg, seg_flag_arg,
+        num_q, seq_len_kv, mask.shape[1], num_splits, expected_flag, seg_enable_arg,
     )
+    _compile_prune_sm100(bf16, cols, head_dim, 0)(*args)
+    if use_seg_args:
+        _compile_prune_sm100(bf16, cols, head_dim, seg_count)(*args)
 
 
 def _refine_sm100(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx,
@@ -546,12 +602,14 @@ def scan_dense(q, kv, kv_scales, weights, ks, ke, out: torch.Tensor, scratch: to
 
 
 def prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, ks, ke, origin, inv_delta, th_bucket,
-               cand_val, cand_idx, cand_cnt, flag=None, expected_flag: int = 0) -> None:
+               cand_val, cand_idx, cand_cnt, flag=None, expected_flag: int = 0,
+               q_seg=None, meta_seg=None, seg_flag=None, seg_count: int = 0) -> None:
     """Key pruning in place of the scan, the same candidates: the score upper bound's mask, then the refine, which
     appends the kept keys whose full score passes the row's raw gate (counts must start at zero). q_prune is the
     planner's operand, already in the pruning kernel's layout."""
     mask = prune_mask(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin, inv_delta, th_bucket,
-                      flag=flag, expected_flag=expected_flag)
+                      flag=flag, expected_flag=expected_flag,
+                      q_seg=q_seg, meta_seg=meta_seg, seg_flag=seg_flag, seg_count=seg_count)
     block_q = PRUNE_BLOCK_Q if _prune_cols(w_prune, bf16=kv_scales is None) == PRUNE_COLS else REFINE_BLOCK_Q
     prune_refine(q, kv, kv_scales, knsc, weights, mask, ks, ke, origin, inv_delta, th_bucket, cand_val, cand_idx,
                  cand_cnt, flag=flag, expected_flag=expected_flag, block_q=block_q)
@@ -564,7 +622,8 @@ def mask_shape(num_q: int, seq_len_kv: int) -> Tuple[int, int, int]:
 
 def prune_mask(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin, inv_delta, th_bucket,
                mask: Optional[torch.Tensor] = None, flag=None, expected_flag: int = 0,
-               tail_norm=None, l_tail=None) -> torch.Tensor:
+               tail_norm=None, l_tail=None,
+               q_seg=None, meta_seg=None, seg_flag=None, seg_count: int = 0) -> torch.Tensor:
     """Pruning's first kernel: the mask (mask_shape) of the keys whose score upper bound passes some row's gate in
     each 8-row half."""
     if mask is None:
@@ -574,7 +633,8 @@ def prune_mask(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin,
                    flag=flag, expected_flag=expected_flag)
     else:
         _mask_sm100(q_prune, kv, kv_scales, knsc, w_prune, allowance, ks, ke, origin, inv_delta, th_bucket, mask,
-                    flag=flag, expected_flag=expected_flag, tail_norm=tail_norm, l_tail=l_tail)
+                    flag=flag, expected_flag=expected_flag, tail_norm=tail_norm, l_tail=l_tail,
+                    q_seg=q_seg, meta_seg=meta_seg, seg_flag=seg_flag, seg_count=seg_count)
     return mask
 
 
@@ -645,15 +705,21 @@ def _compile_decide(three_way: bool = False, use_eff_window: bool = False):
         Decide(three_way=three_way, use_eff_window=use_eff_window),
         make_fake_tensor(Int32, est_shape),
         make_fake_tensor(Int32, est_shape),
+        make_fake_tensor(Int32, est_shape),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, (1,)),
+        make_fake_tensor(Int32, (1,)),
         make_fake_tensor(Float32, (1,)),
         Int32(0),
         Int32(0),
+        Int32(0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
         Float32(0.0),
         Float32(0.0),
         Float32(0.0),
@@ -670,15 +736,19 @@ def _estimate_scratch(device_index: int) -> torch.Tensor:
     return torch.empty(1, dtype=torch.float32, device=torch.device("cuda", device_index))
 
 
-def decide(est16, est24, ks, ke, scan_ks, prune16_ks, prune24_ks, flag, seq_len_kv: int,
+def decide(est16, est24, est16_seg, ks, ke, scan_ks, prune16_ks, prune24_ks, flag, seg_flag, seq_len_kv: int,
            p16: float, c16: float, b16: float, p24: float = 0.0, c24: float = 0.0, b24: float = 0.0,
-           estimate=None, *, three_way: bool = False, use_eff_window: bool = False) -> None:
-    """Adaptive pruning's choice on the device from estimate sample masks: flag[0] in {0: scan, 1: 16-col, 2: 24-col}."""
+           p16_seg: float = 0.0, c16_seg: float = 0.0, b16_seg: float = 0.0, estimate=None, *,
+           three_way: bool = False, use_eff_window: bool = False, use_seg_eval: bool = False) -> None:
+    """Adaptive pruning's choice on the device from estimate sample masks: flag[0] in {0: scan, 1: 16-col, 2: 24-col}
+    and, when seg_flag is not None, seg_flag[0] in {0: global neg agg, 1: segmented PAA neg agg}."""
     if estimate is None:
         estimate = _estimate_scratch(ks.device.index)
+    seg_eval_mode = 0 if seg_flag is None else (2 if use_seg_eval else 1)
+    sf = _zero_flag(ks.device.index) if seg_flag is None else seg_flag
     _compile_decide(three_way, use_eff_window)(
-        est16, est24, ks, ke, scan_ks, prune16_ks, prune24_ks, flag, estimate,
-        ks.shape[0], seq_len_kv, p16, c16, b16, p24, c24, b24,
+        est16, est24, est16_seg, ks, ke, scan_ks, prune16_ks, prune24_ks, flag, sf, estimate,
+        ks.shape[0], seq_len_kv, seg_eval_mode, p16, c16, b16, p24, c24, b24, p16_seg, c16_seg, b16_seg,
     )
 
 
@@ -702,6 +772,214 @@ def smem_chol_solve64(g: torch.Tensor, y_t: torch.Tensor, q_t: torch.Tensor,
     _compile_smem_chol_solve64()(g, y_t, q_t, flag_t, int(flag is not None))
 
 
+BASIS_SCRATCH_SHAPE = (2, COV_SPLIT_K, HEAD_DIM, HEAD_DIM)
+BASIS_SCRATCH_BYTES = 2 * COV_SPLIT_K * HEAD_DIM * HEAD_DIM * 4
+
+
+@functools.cache
+def _compile_basis_cov64():
+    num_q, seq_len_kv = cute.sym_int(), cute.sym_int()
+    return cute.compile(
+        BasisCov64(),
+        make_fake_tensor(cutlass.BFloat16, (num_q, NUM_HEADS, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Float32, (num_q, NUM_HEADS), divisibility=4),
+        make_fake_tensor(cutlass.BFloat16, (seq_len_kv, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Float32, (COV_SPLIT_K, HEAD_DIM, HEAD_DIM), divisibility=4),
+        make_fake_tensor(Float32, (COV_SPLIT_K, HEAD_DIM, HEAD_DIM), divisibility=4),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+@functools.cache
+def _compile_basis_stiefel64():
+    return cute.compile(
+        BasisStiefel64(),
+        make_fake_tensor(Float32, (COV_SPLIT_K, HEAD_DIM, HEAD_DIM), divisibility=4),
+        make_fake_tensor(Float32, (COV_SPLIT_K, HEAD_DIM, HEAD_DIM), divisibility=4),
+        make_fake_tensor(Float32, (HEAD_DIM_K64, HEAD_DIM), divisibility=4),
+        make_fake_tensor(Float32, (HEAD_DIM, HEAD_DIM_K64), divisibility=4),
+        make_fake_tensor(cutlass.BFloat16, (HEAD_DIM, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(cutlass.BFloat16, (HEAD_DIM, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0), _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+def compute_basis_64_sm100(
+    q: torch.Tensor, weights: torch.Tensor, kv: torch.Tensor, omega_t: torch.Tensor,
+    r_out: torch.Tensor, r_hi: torch.Tensor, r_lo: torch.Tensor,
+    flag: Optional[torch.Tensor] = None,
+    basis_scratch: Optional[torch.Tensor] = None,
+) -> None:
+    """Flag-gated 2-kernel CuTe DSL Stiefel top-64 basis builder (BasisCov64 + BasisStiefel64).
+
+    ``basis_scratch``, when supplied, is a caller-/call-owned float32 tensor of shape
+    ``BASIS_SCRATCH_SHAPE`` (``(2, COV_SPLIT_K, 128, 128)``); otherwise a fresh per-call buffer is
+    allocated on ``q.device`` so independent calls and CUDA Graphs never share writable covariance."""
+    if basis_scratch is None:
+        basis_scratch = torch.empty(BASIS_SCRATCH_SHAPE, dtype=torch.float32, device=q.device)
+    elif (
+        tuple(basis_scratch.shape) != BASIS_SCRATCH_SHAPE
+        or basis_scratch.dtype != torch.float32
+        or basis_scratch.device != q.device
+        or not basis_scratch.is_contiguous()
+    ):
+        raise ValueError(
+            f"basis_scratch must be contiguous float32 {BASIS_SCRATCH_SHAPE} on {q.device}, "
+            f"got {basis_scratch.dtype} {tuple(basis_scratch.shape)} on {basis_scratch.device}"
+        )
+    sq_part, sk_part = basis_scratch[0], basis_scratch[1]
+    flag_t = _zero_flag(q.device.index) if flag is None else flag
+    gated = int(flag is not None)
+    num_q, seq_len_kv = q.shape[0], kv.shape[0]
+    step_q = max(1, num_q // 256)
+    step_k = max(1, seq_len_kv // 4096)
+    _compile_basis_cov64()(
+        q.contiguous(), weights.contiguous(), kv.contiguous(),
+        sq_part, sk_part, flag_t, num_q, seq_len_kv, step_q, step_k, gated,
+    )
+    _compile_basis_stiefel64()(sq_part, sk_part, omega_t, r_out, r_hi, r_lo, flag_t, gated)
+
+
+@functools.cache
+def _compile_plan_k128(bf16: bool, use_seg: bool, need_global_a: bool):
+    num_q, qs_rows, ws_flat, seg_flat, qseg_rows, mseg_flat, est_rows = (cute.sym_int() for _ in range(7))
+    elem = _elem(bf16)
+    return cute.compile(
+        PlanK128Sm100(bf16=bf16, need_estimate=False, use_seg=use_seg, need_global_a=need_global_a, warps_per_cta=4),
+        make_fake_tensor(elem, (num_q, NUM_HEADS, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Float32, (num_q, NUM_HEADS), divisibility=4),
+        make_fake_tensor(Float32, (num_q, NUM_HEADS), divisibility=4),
+        make_fake_tensor(elem, (qs_rows, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Float32, (ws_flat,), divisibility=4),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Int32, (seg_flat,)),
+        make_fake_tensor(elem, (qseg_rows, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Float32, (mseg_flat,), divisibility=4),
+        make_fake_tensor(elem, (PLAN_SAMPLES, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Int32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Float32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Float32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Int32, (est_rows, EST_WORDS)),
+        make_fake_tensor(Int32, (est_rows, EST_WORDS)),
+        make_fake_tensor(Int32, (1,)),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0),
+        Float32(0.0), Int32(0), _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+def plan_k128_finish(
+    q, weights, activity, q_view, w_view, allowance,
+    seg_masks, q_seg, meta_seg,
+    k_samples, cols, s_samples, knsc_samples,
+    ks, ke, origin, inv_delta, th_bucket,
+    est, est_seg, flag, seg_flag,
+    *, num_q: int, padded: int, ncols: int, stride: int, sample_step: int,
+    target_flag: int, skip_est: bool, write_plan: bool, seg_gate: int,
+    use_activity: bool, use_seg: bool, need_global_a: bool, nseg: int,
+    rounding: float, bf16: bool,
+) -> None:
+    """SM100 K=128 CuTe DSL finish planner (1 warp/row, 4 warps/CTA = 128 threads, zero spills).
+    B200 verified resources (dyn SMEM + 1 KiB SM100 HW reserve):
+      - BF16 glob/seg: REG=40/56, dyn SMEM=50,688 B (49.50 KiB) -> 4 CTAs/SM (16 warps/SM, SMEM-bound);
+        persistent `min(cdiv(padded, 4), 4 * SMs)` = 1 full wave (beats full grid by 0.51-8.23% on 12/12 shapes
+        and avoids 5*SM/6*SM tail-wave quantization; 1.41-2.11x faster than Triton finish).
+      - FP8 glob/seg: REG=64/62, dyn SMEM=43,008/34,304 B (42.00/33.50 KiB) -> 5/6 CTAs/SM (20/24 warps/SM, SMEM-bound);
+        full `cdiv(padded, 4)` saturates both 5 and 6 CTAs/SM without underfilling (4*SM is +4.9-33.3% slower;
+        1.96-2.94x faster than Triton finish)."""
+    sms = sm_count(q.device.index)
+    full_ctas = (padded + 3) // 4
+    grid_x = min(full_ctas, 4 * sms) if bf16 else full_ctas
+    sf = _zero_flag(q.device.index) if seg_flag is None else seg_flag
+    _compile_plan_k128(bf16, use_seg, need_global_a)(
+        as_operand(q).contiguous(), weights.contiguous(), activity.contiguous(),
+        as_operand(q_view), w_view.reshape(-1), allowance,
+        seg_masks.reshape(-1), as_operand(q_seg), meta_seg.reshape(-1),
+        as_operand(k_samples), cols, s_samples, knsc_samples,
+        ks, ke, origin, inv_delta, th_bucket,
+        est, est_seg, flag, sf,
+        num_q, padded, ncols, stride, 0, sample_step,
+        1, target_flag, int(skip_est), int(write_plan), seg_gate,
+        int(use_activity), nseg, rounding, grid_x,
+    )
+
+
+@functools.cache
+def _compile_plan_k64(use_seg: bool):
+    num_q, qs_rows, ws_flat, seg_flat, qseg_rows, mseg_flat, est_rows = (cute.sym_int() for _ in range(7))
+    return cute.compile(
+        PlanK64Sm100(need_estimate=False, use_seg=use_seg),
+        make_fake_tensor(cutlass.BFloat16, (num_q, NUM_HEADS, HEAD_DIM), divisibility=16),
+        make_fake_tensor(Float32, (num_q, NUM_HEADS), divisibility=4),
+        make_fake_tensor(cutlass.BFloat16, (HEAD_DIM, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(cutlass.BFloat16, (HEAD_DIM, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(cutlass.BFloat16, (PLAN_SAMPLES, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(Float32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Float32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Int32, (PLAN_SAMPLES,)),
+        make_fake_tensor(Float32, (num_q, NUM_HEADS), divisibility=4),
+        make_fake_tensor(Int32, (seg_flat,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Int32, (num_q,)),
+        make_fake_tensor(cutlass.BFloat16, (qs_rows, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(Float32, (ws_flat,), divisibility=4),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(Float32, (num_q,)),
+        make_fake_tensor(cutlass.BFloat16, (qseg_rows, HEAD_DIM_K64), divisibility=8),
+        make_fake_tensor(Float32, (mseg_flat,), divisibility=4),
+        make_fake_tensor(Int32, (est_rows, EST_WORDS)),
+        make_fake_tensor(Int32, (est_rows, EST_WORDS)),
+        make_fake_tensor(Int32, (1,)),
+        make_fake_tensor(Int32, (1,)),
+        Int32(0), Int32(0), Int32(0), Float32(0.0), Float32(0.0),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), _stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+def plan_k64_finish(
+    q, weights, r_hi, r_lo, ks_a, knsc_samples, ktail_samples, cols, activity, seg_masks,
+    ks, ke, origin, inv_delta, th_bucket,
+    q_view, w_view, allowance, l_tail, q_seg, meta_seg,
+    est, est_seg, flag, seg_flag,
+    *, num_q: int, padded: int, rounding: float, inv_alpha: float,
+    stride: int, target_flag: int, write_plan: bool, seg_gate: int,
+    ncols: int, nseg: int, use_activity: bool, use_seg: bool, need_global_a: bool,
+) -> None:
+    """SM100 BF16 K=64 CuTe DSL finish planner (4 warps/row x 2 rows/CTA = 256 threads, fused sG3 Pythagorean tail-Gram).
+    B200 verified resources: global/seg REG=120/115, dyn SMEM=76,672 B (74.88 KiB, SMEM allows 3 CTAs/SM,
+    register-bound at 2 CTAs/SM = 16 warps/SM, zero spills). Persistent `min(cdiv(padded, 2), 4 * SMs)` = 2 full
+    resident waves (beats 3*SM by 11.5-23.8% and full grid by 5.9-8.0% via sRhi/sRlo reuse; 1.27-2.04x vs Triton)."""
+    sms = sm_count(q.device.index)
+    grid_x = min((padded + 1) // 2, 4 * sms)
+    sf = _zero_flag(q.device.index) if seg_flag is None else seg_flag
+    _compile_plan_k64(use_seg)(
+        q.contiguous(), weights.contiguous(), r_hi, r_lo,
+        ks_a, knsc_samples, ktail_samples, cols, activity.contiguous(), seg_masks.reshape(-1),
+        ks, ke, origin, inv_delta, th_bucket,
+        q_view, w_view.reshape(-1), allowance, l_tail, q_seg, meta_seg.reshape(-1),
+        est, est_seg, flag, sf,
+        num_q, padded, padded, rounding, inv_alpha,
+        0, 1, stride, target_flag, 0, int(write_plan), seg_gate,
+        ncols, nseg, int(use_activity), int(need_global_a), grid_x,
+    )
+
+
 @functools.cache
 def _compile_decide_k64():
     num_q, est_rows = cute.sym_int(), cute.sym_int()
@@ -713,6 +991,8 @@ def _compile_decide_k64():
         make_fake_tensor(Int32, est_shape),
         make_fake_tensor(Int32, est_shape),
         make_fake_tensor(Int32, est_shape),
+        make_fake_tensor(Int32, est_shape),
+        make_fake_tensor(Int32, est_shape),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
@@ -720,8 +1000,11 @@ def _compile_decide_k64():
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, vec),
         make_fake_tensor(Int32, (1,)),
+        make_fake_tensor(Int32, (1,)),
         make_fake_tensor(Float32, (1,)),
-        Int32(0), Int32(0),
+        Int32(0), Int32(0), Int32(0),
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.0),
         Float32(0.0), Float32(0.0), Float32(0.0),
         Float32(0.0), Float32(0.0), Float32(0.0),
         Float32(0.0), Float32(0.0), Float32(0.0),
@@ -731,17 +1014,30 @@ def _compile_decide_k64():
     )
 
 
-def decide_k64(est16, est24, est16_k64, est24_k64, ks, ke, prune16_ks, prune24_ks, prune16_k64_ks, prune24_k64_ks,
-               flag, seq_len_kv: int,
+def decide_k64(est16, est24, est16_seg, est16_k64, est24_k64, est16_k64_seg, ks, ke,
+               prune16_ks, prune24_ks, prune16_k64_ks, prune24_k64_ks,
+               flag, seg_flag, seq_len_kv: int,
                p16: float, c16: float, b16: float, p24: float, c24: float, b24: float,
                p16_64: float, c16_64: float, b16_64: float, p24_64: float, c24_64: float, b24_64: float,
-               estimate=None) -> None:
+               p16_seg: float, c16_seg: float, b16_seg: float,
+               p16_64_seg: float, c16_64_seg: float, b16_64_seg: float,
+               estimate=None, *, use_seg_eval: bool = False, use_seg_eval_k64: Optional[bool] = None) -> None:
     if estimate is None:
         estimate = _estimate_scratch(ks.device.index)
+    if seg_flag is None:
+        seg_eval_mode = 0
+    else:
+        eval_k64 = use_seg_eval if use_seg_eval_k64 is None else use_seg_eval_k64
+        seg_eval_mode = (2 if use_seg_eval else 0) | (4 if eval_k64 else 0)
+        if seg_eval_mode == 0:
+            seg_eval_mode = 1
+    sf = _zero_flag(ks.device.index) if seg_flag is None else seg_flag
     _compile_decide_k64()(
-        est16, est24, est16_k64, est24_k64, ks, ke, prune16_ks, prune24_ks, prune16_k64_ks, prune24_k64_ks,
-        flag, estimate, ks.shape[0], seq_len_kv,
+        est16, est24, est16_seg, est16_k64, est24_k64, est16_k64_seg, ks, ke,
+        prune16_ks, prune24_ks, prune16_k64_ks, prune24_k64_ks,
+        flag, sf, estimate, ks.shape[0], seq_len_kv, seg_eval_mode,
         p16, c16, b16, p24, c24, b24, p16_64, c16_64, b16_64, p24_64, c24_64, b24_64,
+        p16_seg, c16_seg, b16_seg, p16_64_seg, c16_64_seg, b16_64_seg,
     )
 
 
@@ -899,6 +1195,10 @@ def triage(health, bad_rows, ks, ke, q, weights, row_map, slot_ks, slot_ke, q_ga
 
 def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
     """Compile every kernel variant a selection on this architecture and dtype can take (each once per process)."""
+    dev_idx = torch.cuda.current_device()
+    if not torch.cuda.is_current_stream_capturing():
+        _zero_flag_cached(dev_idx)
+        _dummy_meta_seg_cached(dev_idx)
     if arch_major == 9:
         for single_split in (True, False):
             _compile_scan_sm90(bf16, single_split, False)
@@ -909,13 +1209,21 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int) -> None:
         for single_split in (True, False):
             _compile_scan_sm100(single_split, bf16, False)
         _compile_scan_sm100(False, bf16, True)
-        _compile_plan_activity(bf16, True)
-        _compile_plan_activity(bf16, False)
-        _compile_prune_sm100(bf16, PRUNE_COLS)
-        _compile_prune_sm100(bf16, PRUNE_COLS_24)
+        for seg_count in (0, SEG_COUNT, SEG_COUNT_LONG):
+            _compile_plan_activity(bf16, True, seg_count)
+            _compile_plan_activity(bf16, False, seg_count)
+            _compile_prune_sm100(bf16, PRUNE_COLS, HEAD_DIM, seg_count)
+            if bf16:
+                _compile_prune_sm100(True, PRUNE_COLS, HEAD_DIM_K64, seg_count)
+        _compile_plan_k128(bf16, False, True)
+        _compile_plan_k128(bf16, True, False)
+        _compile_prune_sm100(bf16, PRUNE_COLS_24, HEAD_DIM, 0)
         if bf16:
-            _compile_prune_sm100(True, PRUNE_COLS, HEAD_DIM_K64)
-            _compile_prune_sm100(True, PRUNE_COLS_24, HEAD_DIM_K64)
+            _compile_prune_sm100(True, PRUNE_COLS_24, HEAD_DIM_K64, 0)
+            _compile_basis_cov64()
+            _compile_basis_stiefel64()
+            _compile_plan_k64(False)
+            _compile_plan_k64(True)
             _compile_smem_chol_solve64()
             _compile_decide_k64()
         _compile_refine_sm100(bf16, REFINE_BLOCK_Q)

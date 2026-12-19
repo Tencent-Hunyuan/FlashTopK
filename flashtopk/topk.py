@@ -114,7 +114,11 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
                     pruning: str = "adaptive",
                     device: Optional[Union[torch.device, str, int]] = None) -> int:
     """Peak device memory (bytes) of a Selector planned for ``(max_rows, max_kv)`` plus per-call transient buffers
-    (pruning plan and survivor mask when ``pruning`` can activate, and SM90's transposed Q operand)."""
+    (pruning plan and survivor mask when ``pruning`` can activate, plus SM90's transposed Q operand).
+
+    On SM100 BF16 adaptive selectors that can activate K=64, the writable split-K covariance scratch
+    (``launch.BASIS_SCRATCH_BYTES``) is pre-allocated by ``Selector.plan()`` (owned per-Selector, counted once in
+    ``selector_bytes`` and excluded from ``pruning_workspace_bytes`` to avoid double counting)."""
     if max_rows < 0 or max_kv < 0:
         raise ValueError(f"max_rows and max_kv must be non-negative, got {max_rows}, {max_kv}")
     if dtype not in (torch.float8_e4m3fn, torch.bfloat16):
@@ -151,8 +155,28 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
             and max_rows * max_kv >= planner.K64_MIN_WORK
             and os.environ.get("FLASHTOPK_K64", "1") != "0"
         )
+        # Selector.plan() owns the per-Selector SM100 K=64 covariance scratch; count it in selector_bytes once.
+        selector_basis_bytes = launch.BASIS_SCRATCH_BYTES if (arch_major == 10 and enable_k64) else 0
+        selector_bytes += selector_basis_bytes
+        cand_seg = (
+            planner.seg_count_for_kv(max_kv)
+            if (
+                pruning == "adaptive"
+                and arch_major == 10
+                and max_rows > 64
+                and max_kv >= planner.SEG_MIN_KEYS
+                and os.environ.get("FLASHTOPK_SEG_AGG", "1") != "0"
+            )
+            else 0
+        )
+        enable_seg = cand_seg > 0 and (
+            dev_idx is None
+            or planner.seg_costs_calibrated(dev_idx, dtype == torch.bfloat16, 128, cand_seg)
+            or (enable_k64 and planner.seg_costs_calibrated(dev_idx, True, planner.HEAD_DIM_K64, cand_seg))
+        )
         prune_bytes = planner.pruning_workspace_bytes(
-            max_rows, max_kv, dtype, arch_major, three_way=three_way, enable_k64=enable_k64
+            max_rows, max_kv, dtype, arch_major, three_way=three_way, enable_k64=enable_k64,
+            enable_seg=enable_seg, include_basis_scratch=(selector_basis_bytes == 0),
         )
     sm90_q_bytes = (
         math.ceil(max_rows / NEXT_N) * NEXT_N * NUM_HEADS * HEAD_DIM * elem_bytes
@@ -265,18 +289,55 @@ class Selector:
         self.last_info: Optional[Info] = None
         self._arena = None
         self._recovery = None
+        self._basis_scratch: Optional[torch.Tensor] = None
+
+    def _needs_basis_scratch(self, max_rows: int, max_kv: int) -> bool:
+        """Whether this Selector can activate SM100 BF16 K=64 and should pre-allocate its writable covariance
+        scratch (`launch.BASIS_SCRATCH_SHAPE`, 1 MiB) inside ``plan()``."""
+        return (
+            self.pruning == "adaptive"
+            and self.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(self.device)[0] == 10
+            and max_kv >= planner.K64_MIN_KEYS
+            and max_rows * max_kv >= planner.K64_MIN_WORK
+            and os.environ.get("FLASHTOPK_K64", "1") != "0"
+            and will_prune(max_rows, max_kv, dtype=self.dtype, device=self.device.index)
+        )
 
     def plan(self, max_rows: int, max_kv: int, warmup: bool = True) -> "Selector":
-        """Allocate the workspace for calls of up to max_rows rows (at most chunk_size of them at once) and max_kv
-        keys, growing an earlier plan, and with warmup compile every CuTe kernel variant the calls can take, so run()
-        never compiles one (the Triton planner compiles at its first use and caches on disk)."""
+        """Request-independent preparation (capacity/dtype/arch workspace, kernel compilation, read-only constants)
+        that can complete at service startup.
+
+        Allocates workspace for calls of up to ``max_rows`` rows (at most ``chunk_size`` at once) and ``max_kv`` keys,
+        growing an earlier plan, and with ``warmup=True`` compiles every CuTe kernel variant so ``run()`` never
+        compiles one (Triton kernels compile on first use and cache on disk). All request-dependent work (Q/KV/weights/
+        window sampling, statistics, route choice, dimensionality reduction, pruning, refine, select, recovery) remains
+        inside ``run()``.
+
+        Concurrency & CUDA Graph ownership:
+        - Every ``Selector`` owns its own writable buffers (``_arena``, ``_flag``, ``_basis_scratch``, etc.) and
+          never shares writable storage with another ``Selector``. Independent ``Selector`` instances can therefore
+          capture and replay CUDA Graphs concurrently on separate streams and be destroyed independently.
+        - On a single ``Selector``, sequential/interleaved replays of multiple Graphs are safe (every call overwrites
+          ``_basis_scratch`` completely before reading it); concurrent execution on the same ``Selector`` is
+          unsupported. Once allocated, ``_basis_scratch`` has fixed shape ``launch.BASIS_SCRATCH_SHAPE`` and is
+          preserved across capacity growth; a ``Selector`` must outlive any Graph captured against its workspace."""
         if warmup:
             words_per_head = 128 * torch.empty((), dtype=self.dtype).element_size() // 4
             launch.warmup(torch.cuda.get_device_capability(self.device)[0], self.dtype == torch.bfloat16, self.topk,
                           words_per_head)
+        if self.dtype == torch.bfloat16:
+            planner._prewarm_basis_omega(self.device.index)
         max_rows = min(max_rows, self.chunk_size)
         max_rows, max_kv = max(max_rows, self.max_rows), max(max_kv, self.max_kv)
-        if max_rows == 0 or (max_rows == self.max_rows and max_kv == self.max_kv and self._arena is not None):
+        if max_rows == 0:
+            return self
+        need_basis_scratch = self._needs_basis_scratch(max_rows, max_kv)
+        if max_rows == self.max_rows and max_kv == self.max_kv and self._arena is not None:
+            if need_basis_scratch and self._basis_scratch is None:
+                self._basis_scratch = torch.empty(
+                    launch.BASIS_SCRATCH_SHAPE, dtype=torch.float32, device=self.device
+                )
             return self
         dev = self.device
         rows = [r for r in (max_rows, min(max_rows, 1023), min(max_rows, 127)) if r > 0]
@@ -294,7 +355,10 @@ class Selector:
         self._prune24_ks = torch.empty(max_rows, **i32)
         self._prune16_k64_ks = torch.empty(max_rows, **i32) if self.dtype == torch.bfloat16 else None
         self._prune24_k64_ks = torch.empty(max_rows, **i32) if self.dtype == torch.bfloat16 else None
+        if need_basis_scratch and self._basis_scratch is None:
+            self._basis_scratch = torch.empty(launch.BASIS_SCRATCH_SHAPE, dtype=torch.float32, device=dev)
         self._flag = torch.zeros(1, **i32)
+        self._seg_flag = torch.zeros(1, **i32)
         self._estimate = torch.zeros(1, dtype=torch.float32, device=dev)
         self._health = torch.zeros(HEALTH_WORDS, dtype=torch.int64, device=dev)
         self._call_health = torch.zeros(HEALTH_WORDS, dtype=torch.int64, device=dev)
@@ -442,22 +506,29 @@ class Selector:
                 plan = planner.adaptive_estimate(
                     q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket,
                     self._flag, scan_ks, prune_ks, self._estimate, prune24_ks, use_eff_window=True,
-                    prune16_k64_ks=p16_k64_ks, prune24_k64_ks=p24_k64_ks,
+                    prune16_k64_ks=p16_k64_ks, prune24_k64_ks=p24_k64_ks, seg_flag=self._seg_flag,
+                    basis_scratch=(self._basis_scratch if use_k64 else None),
                 )
                 estimate = self._estimate
                 launch.scan(q, kv, kv_scales, weights, scan_ks, ke, *gate)
-                q_prune, w_prune, allowance, knsc, _ = planner.adaptive_finish(plan, kv, self._flag)
+                q_prune, w_prune, allowance, knsc, _ = planner.adaptive_finish(plan, kv, self._flag, self._seg_flag)
+                q_seg, meta_seg, seg_count = plan.seg_operands(16, 128)
                 if three_way:
                     mask = launch.prune_mask(q_prune, kv, kv_scales, knsc, w_prune, allowance, prune_ks, ke,
-                                             origin, inv_delta, th_bucket, flag=self._flag, expected_flag=1)
+                                             origin, inv_delta, th_bucket, flag=self._flag, expected_flag=1,
+                                             q_seg=q_seg, meta_seg=meta_seg, seg_flag=self._seg_flag,
+                                             seg_count=seg_count)
                     q24, w24, _, _, _ = plan.operands(PRUNE_COLS_24)
                     launch.prune_mask(q24, kv, kv_scales, knsc, w24, allowance, prune24_ks, ke,
                                       origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=2)
                     if use_k64:
                         q16k, w16k, _, l_tail, kv_k64, _, tail_norm = plan.operands_k64(16)
+                        q_seg_k64, meta_seg_k64, seg_count_k64 = plan.seg_operands(16, 64)
                         launch.prune_mask(q16k, kv_k64, None, knsc, w16k, allowance, p16_k64_ks, ke,
                                           origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=3,
-                                          tail_norm=tail_norm, l_tail=l_tail)
+                                          tail_norm=tail_norm, l_tail=l_tail,
+                                          q_seg=q_seg_k64, meta_seg=meta_seg_k64, seg_flag=self._seg_flag,
+                                          seg_count=seg_count_k64)
                         q24k, w24k, _, _, _, _, _ = plan.operands_k64(PRUNE_COLS_24)
                         launch.prune_mask(q24k, kv_k64, None, knsc, w24k, allowance, p24_k64_ks, ke,
                                           origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=4,
@@ -473,7 +544,9 @@ class Selector:
                                             flag=self._flag, expected_flag=4, block_q=8)
                 else:
                     launch.prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, prune_ks, ke, *gate,
-                                      flag=self._flag, expected_flag=1)
+                                      flag=self._flag, expected_flag=1,
+                                      q_seg=q_seg, meta_seg=meta_seg, seg_flag=self._seg_flag,
+                                      seg_count=seg_count)
                 pruned = self._flag
             launch.select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_rows,
                           write_scores=self.return_scores, gate=(origin, inv_delta, th_bucket))
