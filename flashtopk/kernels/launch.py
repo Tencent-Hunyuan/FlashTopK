@@ -221,15 +221,18 @@ def pick_qsa_sm100_block_q(num_q: int, bf16: bool, dense: bool) -> int:
     return QSA_BLOCK_Q
 
 
-def qsa_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int, next_n: int) -> Tuple[int, int, int]:
-    """Schedule QSA CTAs to saturate one full GPU wave without tail-wave quantization."""
+def qsa_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int, next_n: int,
+                      *, dense: bool) -> Tuple[int, int, int]:
+    """Return (KV splits, full tiles, tail chunks) for an SM100 QSA scan."""
     num_tiles = math.ceil(num_q / next_n)
-    if int(0.68 * sm_count) <= num_tiles <= sm_count:
-        return 1, num_tiles, 1
-    if num_tiles < sm_count:
+    if num_tiles < int(0.68 * sm_count):
         max_useful = max(1, (math.ceil(seq_len_kv / BLOCK_KV) + 3) // 4)
         splits = min(max_useful, max(1, sm_count // num_tiles))
         return splits, num_tiles, 1
+    # Only sparse scans remap extra tail blocks. Dense scans (including whole-call
+    # recovery) use tile = num_tiles - 1 - blockIdx.x and can split only on grid.y.
+    if dense or num_tiles <= sm_count:
+        return 1, num_tiles, 1
     return pick_scan_schedule(num_q, seq_len_kv, sm_count, next_n=next_n)
 
 
@@ -379,11 +382,9 @@ def _qsa_scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_buc
     has_weights = weights is not None
     has_divisor = score_divisor != 1.0
     block_q = pick_qsa_sm100_block_q(num_q, bf16, dense)
-    num_splits, full_tiles, tail_chunks = qsa_scan_schedule(num_q, seq_len_kv, sm_count(q.device.index), next_n=block_q)
-    # Dense SM100 maps blockIdx.x directly to a reversed query tile. Only the sparse
-    # hybrid kernel remaps extra tail CTAs. Preserve uniform splitting on grid.y.
-    if dense and tail_chunks > 1:
-        full_tiles, tail_chunks = math.ceil(num_q / block_q), 1
+    num_splits, full_tiles, tail_chunks = qsa_scan_schedule(
+        num_q, seq_len_kv, sm_count(q.device.index), next_n=block_q, dense=dense
+    )
     split_mode = 1 if dense else (0 if (num_splits == 1 and tail_chunks == 1) else (1 if tail_chunks == 1 else 2))
     scales = padded_scales(kv_scales) if has_scales else _ones(q.device.index, 4)
     w_arg = weights if has_weights else _dummy_qsa_weights(q.device.index)

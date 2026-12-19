@@ -323,7 +323,7 @@ def test_qsa_sm100_dense_grid(monkeypatch, rows):
     monkeypatch.setattr(launch, "sm_count", lambda device: 152)
     width = 4093
     tiles = rows // 64
-    splits, _, tail = launch.qsa_scan_schedule(rows, width, 152, next_n=64)
+    splits, _, tail = launch.qsa_scan_schedule(rows, width, 152, next_n=64, dense=False)
     assert (tail > 1) if rows == 16384 else (splits > 1)
     compile_scan = launch._compile_qsa_scan_sm100
 
