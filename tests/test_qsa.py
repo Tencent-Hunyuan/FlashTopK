@@ -347,6 +347,31 @@ def test_qsa_sm100_dense_grid(monkeypatch, rows):
     assert bool((out[:, width:] == -1.0).all())
 
 
+@pytest.mark.skipif(gpu_arch() != 10, reason="SM100 whole-call grid")
+@pytest.mark.parametrize("keys,chunk", [(32768, 16384), (49152, 10880)])
+def test_qsa_sm100_active_recovery(keys, chunk, monkeypatch):
+    """Force a full recovery batch and a ragged tail with the 128K and 192K prefill plans."""
+    from flashtopk.kernels.selection import H_BAD, H_OVERFLOW, RECOVERY_ROWS
+
+    monkeypatch.delenv("FLASHTOPK_QSA_BLOCK_Q", raising=False)
+    rows = chunk + 1025
+    dtype = torch.float8_e4m3fn
+    sel = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=dtype, pruning="off", return_scores=True)
+    sel.plan(65536, keys, warmup=False)
+    sel._health[H_OVERFLOW] = 1
+    sel._health[H_BAD] = RECOVERY_ROWS + 1
+    q = torch.ones((rows, 4, 128), dtype=dtype, device="cuda")
+    kv = torch.ones((keys, 128), dtype=dtype, device=q.device)
+    starts = torch.arange(rows, device=q.device, dtype=torch.int32)
+    ends = starts + QSA_TOPK
+    scores = torch.full((rows, QSA_TOPK), -1.0, device=q.device)
+    indices = torch.full_like(scores, -1, dtype=torch.int32)
+    sel._recovery.run(q, kv, None, None, starts, ends, sel._health, sel._bad_rows, scores, indices)
+    # Every valid score is tied. The exact result must contain the entire window in order.
+    assert bool((scores == 512.0).all())
+    assert torch.equal(indices, starts[:, None] + torch.arange(QSA_TOPK, device=q.device, dtype=torch.int32))
+
+
 def test_qsa_zero_health_isolation():
     """Direct-dense path reports zero health even after an earlier scan call on the same Selector."""
     sel = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.bfloat16, pruning="off")

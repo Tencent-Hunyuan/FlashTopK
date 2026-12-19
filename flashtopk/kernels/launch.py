@@ -618,7 +618,7 @@ def qsa_sm90_scan_select_dense_tiled(
     arena_i = arena.view(torch.int32)
     scratch_f = scratch.view(torch.float32)
     ks_f = ks.view(torch.float32)
-    sel_fn = _compile_select(scores.shape[1], DENSE, write_scores, False)
+    sel_fn = _compile_select(scores.shape[1], DENSE, write_scores, False, stream_dense=True)
     u_health, u_bad = _unused_health(dev_idx)
     cached_rows = -1
     scan_fn = None
@@ -956,11 +956,13 @@ def seed_prep(sample, ks, ke, col_lo, col_hi, topk: int, slack_topk: float, k_mi
 
 
 @functools.cache
-def _compile_select(topk: int, source: int, write_scores: bool = True, has_gate: bool = False):
+def _compile_select(topk: int, source: int, write_scores: bool = True, has_gate: bool = False,
+                    *, stream_dense: bool = False):
+    """Specialize streaming dense selection only for the tiled SM90 QSA path."""
     rows, cap, slots, out_rows = (cute.sym_int() for _ in range(4))
     vec = (rows,)
     return cute.compile(
-        Select(topk, source, write_scores=write_scores, has_gate=has_gate),
+        Select(topk, source, write_scores=write_scores, has_gate=has_gate, stream_dense=stream_dense),
         make_fake_tensor(Float32, (rows, cap)),
         make_fake_tensor(Int32, (rows, cap)),
         make_fake_tensor(Int32, vec),
@@ -1090,6 +1092,8 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int, heads: i
             _compile_select(topk, CANDIDATES, write_scores, True)
             for source in (DENSE, STAGED):
                 _compile_select(topk, source, write_scores, False)
+            if arch_major == 9 and topk == 512:
+                _compile_select(topk, DENSE, write_scores, False, stream_dense=True)
         _compile_triage(words_per_head, arch_major == 9, heads=heads, has_weights=False)
         return
 

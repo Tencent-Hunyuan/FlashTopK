@@ -1,6 +1,7 @@
 """Hopper regression coverage for PR16 QSA. Reuse upstream correctness oracles."""
 
 import math
+from functools import partial
 
 import pytest
 import torch
@@ -33,17 +34,18 @@ def test_tiled_dispatch_and_ragged_rows(dtype, rows, width, tiled, monkeypatch):
     starts[:6] = 0
     ends[:6] = torch.tensor([0, 1, 511, 512, 513, width], device=q.device)
     calls = []
-    original = launch.qsa_sm90_scan_select_dense_tiled
+    original = launch._compile_select
 
     def observe(*args, **kwargs):
-        calls.append(args[0].shape[0])
+        if kwargs.get("stream_dense"):
+            calls.append(args[1])
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(launch, "qsa_sm90_scan_select_dense_tiled", observe)
+    monkeypatch.setattr(launch, "_compile_select", observe)
     sel = flashtopk.Selector(512, num_heads=4, dtype=dtype, pruning="off",
                             return_scores=True, score_divisor=math.sqrt(128))
     got = sel.run(q, k, weights, starts, ends, scales)
-    assert calls == ([rows] if tiled else [])
+    assert calls == ([launch.DENSE] if tiled else [])
     dense = qsa_dense_scores(q, k, scales, weights, starts, ends, score_divisor=math.sqrt(128))
     assert_same(got, canonical_topk(dense, 512))
 
@@ -51,7 +53,9 @@ def test_tiled_dispatch_and_ragged_rows(dtype, rows, width, tiled, monkeypatch):
 @requires_gpu
 @pytest.mark.parametrize("width", [8193, 16385, 32768, 65535, 65536])
 @pytest.mark.parametrize("topk", [512, 2048])
-def test_dense_streaming_edges(width, topk):
+def test_dense_streaming_edges(width, topk, monkeypatch):
+    # Force the streaming specialization for these adversarial inputs, even outside the dispatch range.
+    monkeypatch.setattr(launch, "_compile_select", partial(launch._compile_select, stream_dense=True))
     g = torch.Generator(device="cuda").manual_seed(width + topk)
     dense = torch.randn(13, width, generator=g, device="cuda")
     dense[0] = 0.0

@@ -277,11 +277,13 @@ class Select:
     own row of the stage buffers otherwise. STAGED: one CTA per slot, over the slot's stage rows. A slot whose map
     entry is negative is skipped."""
 
-    def __init__(self, topk: int, source: int = CANDIDATES, write_scores: bool = True, has_gate: bool = False):
+    def __init__(self, topk: int, source: int = CANDIDATES, write_scores: bool = True, has_gate: bool = False,
+                 stream_dense: bool = False):
         self.topk = topk
         self.source = source
         self.write_scores = write_scores
         self.has_gate = has_gate and (source == CANDIDATES)
+        self.stream_dense = stream_dense and (source == DENSE)
 
     @cute.jit
     def __call__(
@@ -1571,7 +1573,7 @@ class Select:
                             done_written = done_sorted
 
             # Streaming 2-pass IEEE-14 fast path for DENSE rows with fast_max < n <= 65535 (reusing sArena).
-            if cutlass.const_expr(src == DENSE):
+            if cutlass.const_expr(self.stream_dense):
                 if need_fallback & (n <= Int32(DENSE_STREAM_MAX)):
                     need_fallback, valid, written, done_sorted = self._stream_dense_ieee14(
                         n, row, lo, out_row, mVal, mIndices, mScores, sVal_addr, sKey, sPlace, sCount, hist, sTie,

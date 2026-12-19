@@ -10,6 +10,24 @@ from flashtopk import Selector
 from flashtopk.kernels import launch
 
 
+@pytest.mark.parametrize("arch,topk", [(9, 512), (9, 2048), (10, 512), (10, 2048)])
+def test_streaming_select_warmup(monkeypatch, arch, topk):
+    """Only the tiled SM90 QSA path needs the additional streaming specialization."""
+    for name in ("_compile_qsa_scan_sm90", "_compile_qsa_scan_sm100", "_compile_sample_gather",
+                 "_compile_seed_prep", "_compile_triage"):
+        monkeypatch.setattr(launch, name, lambda *args, **kwargs: None)
+    calls = []
+
+    def record(k, source, write_scores, has_gate, *, stream_dense=False):
+        if stream_dense:
+            calls.append((k, source, write_scores))
+
+    monkeypatch.setattr(launch, "_compile_select", record)
+    launch.warmup(arch, False, topk, 32, heads=4)
+    expected = [(512, launch.DENSE, write) for write in (False, True)]
+    assert calls == (expected if arch == 9 and topk == 512 else [])
+
+
 @pytest.mark.parametrize("sms", [148, 152])
 @pytest.mark.parametrize("tokens", [131072, 196608])
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
@@ -26,9 +44,14 @@ def test_qsa_whole_call_grid(monkeypatch, sms, tokens, dtype):
 
     for name in ("_ones", "_dummy_qsa_weights"):
         monkeypatch.setattr(launch, name, noop)
-    for name in ("_compile_sample_gather", "_compile_seed_prep", "_compile_triage", "_compile_select"):
+    for name in ("_compile_sample_gather", "_compile_seed_prep", "_compile_triage"):
         monkeypatch.setattr(launch, name, lambda *args, **kwargs: noop)
 
+    def standard_select(*args, **kwargs):
+        assert not kwargs.get("stream_dense")
+        return noop
+
+    monkeypatch.setattr(launch, "_compile_select", standard_select)
     keys = tokens // 4
     recovery = []
 
